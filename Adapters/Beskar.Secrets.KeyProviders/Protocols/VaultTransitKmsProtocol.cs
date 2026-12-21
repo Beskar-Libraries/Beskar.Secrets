@@ -3,6 +3,7 @@ using System.Buffers.Text;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using Beskar.Memory.Owners;
 using Beskar.Memory.Results;
@@ -18,18 +19,26 @@ namespace Beskar.Secrets.KeyProviders.Protocols;
 /// </summary>
 public sealed class VaultTransitKmsProtocol : IHttpKmsProtocol
 {
+   private static readonly JsonWriterOptions JsonOptions = new()
+   {
+      Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+   };
+
    private readonly Uri _encryptUri;
    private readonly Uri _decryptUri;
 
    /// <summary>Initializes a new <see cref="VaultTransitKmsProtocol"/>.</summary>
-   public VaultTransitKmsProtocol(Uri vaultBaseAddress, string keyName, string transitMount = "transit")
+   public VaultTransitKmsProtocol(
+      Uri vaultBaseAddress,
+      string keyName,
+      string transitMount = "transit",
+      bool allowInsecureHttp = false)
    {
-      ArgumentNullException.ThrowIfNull(vaultBaseAddress);
+      KmsUriValidation.ValidateEndpointUri(vaultBaseAddress, allowInsecureHttp, nameof(vaultBaseAddress));
       ArgumentException.ThrowIfNullOrWhiteSpace(keyName);
-      ArgumentException.ThrowIfNullOrWhiteSpace(transitMount);
 
       var baseStr = vaultBaseAddress.ToString().TrimEnd('/');
-      var mount = transitMount.Trim('/');
+      var mount = KmsUriValidation.NormalizeAndEscapeMountPath(transitMount, nameof(transitMount));
       var escapedKey = Uri.EscapeDataString(keyName);
 
       _encryptUri = new Uri($"{baseStr}/v1/{mount}/encrypt/{escapedKey}");
@@ -40,38 +49,29 @@ public sealed class VaultTransitKmsProtocol : IHttpKmsProtocol
    public HttpRequestMessage CreateWrapRequest(ReadOnlySpan<byte> plaintextKey)
    {
       var base64Len = Base64.GetMaxEncodedToUtf8Length(plaintextKey.Length);
-      Span<byte> b64 = base64Len <= 128 ? stackalloc byte[base64Len] : new byte[base64Len];
+      using var b64Owner = base64Len > 128 ? new SpanOwner<byte>(base64Len, clearArray: true) : default;
+      var b64 = base64Len <= 128 ? stackalloc byte[base64Len] : b64Owner.Span;
 
       try
       {
          Base64.EncodeToUtf8(plaintextKey, b64, out _, out var written);
-         var rented = ArrayPool<byte>.Shared.Rent(written + 32);
+         using var buffer = new ZeroingBufferWriter(written + 32);
 
-         try
+         using (var json = new Utf8JsonWriter(buffer, JsonOptions))
          {
-            using var ms = new MemoryStream(rented, writable: true);
-
-            using (var json = new Utf8JsonWriter(ms))
-            {
-               json.WriteStartObject();
-               json.WriteString("plaintext"u8, b64[..written]);
-               json.WriteEndObject();
-            }
-
-            var payload = rented.AsSpan(0, (int)ms.Position).ToArray();
-            var request = new HttpRequestMessage(HttpMethod.Post, _encryptUri)
-            {
-               Content = new ZeroingByteArrayContent(payload)
-            };
-
-            request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-            return request;
+            json.WriteStartObject();
+            json.WriteString("plaintext"u8, b64[..written]);
+            json.WriteEndObject();
          }
-         finally
+
+         var payload = buffer.WrittenSpan.ToArray();
+         var request = new HttpRequestMessage(HttpMethod.Post, _encryptUri)
          {
-            CryptographicOperations.ZeroMemory(rented);
-            ArrayPool<byte>.Shared.Return(rented);
-         }
+            Content = new ZeroingByteArrayContent(payload)
+         };
+
+         request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+         return request;
       }
       finally
       {
@@ -111,7 +111,7 @@ public sealed class VaultTransitKmsProtocol : IHttpKmsProtocol
    {
       var buffer = new ArrayBufferWriter<byte>(wrappedKeyBlob.Length + 32);
 
-      using (var json = new Utf8JsonWriter(buffer))
+      using (var json = new Utf8JsonWriter(buffer, JsonOptions))
       {
          json.WriteStartObject();
          json.WriteString("ciphertext"u8, wrappedKeyBlob);

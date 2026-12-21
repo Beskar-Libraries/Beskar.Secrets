@@ -62,6 +62,22 @@ public sealed partial class SecretsGenerator
       defaultSeverity: DiagnosticSeverity.Error,
       isEnabledByDefault: true);
 
+   internal static readonly DiagnosticDescriptor OptionalPropertyMustBeNullableRule = new(
+      id: "BSKSEC008",
+      title: "Optional secret property must be nullable",
+      messageFormat: "Optional property '{0}' decorated with [SecretProperty(Required = false)] must be declared nullable (SecretLease?)",
+      category: DiagnosticsCategory,
+      defaultSeverity: DiagnosticSeverity.Error,
+      isEnabledByDefault: true);
+
+   internal static readonly DiagnosticDescriptor FileLocalTypeNotSupportedRule = new(
+      id: "BSKSEC009",
+      title: "File-local types are not supported by [SecretSection]",
+      messageFormat: "Type '{0}' cannot use the 'file' modifier because [SecretSection] generates a separate partial source file",
+      category: DiagnosticsCategory,
+      defaultSeverity: DiagnosticSeverity.Error,
+      isEnabledByDefault: true);
+
    private static readonly Dictionary<string, DiagnosticDescriptor> DiagnosticsMap = new(StringComparer.Ordinal)
    {
       [MustBePartialRule.Id] = MustBePartialRule,
@@ -70,6 +86,8 @@ public sealed partial class SecretsGenerator
       [EmptySecretNameRule.Id] = EmptySecretNameRule,
       [EnclosingTypeMustBePartialRule.Id] = EnclosingTypeMustBePartialRule,
       [DuplicateSecretPathRule.Id] = DuplicateSecretPathRule,
-      [UnsupportedSectionTypeRule.Id] = UnsupportedSectionTypeRule
+      [UnsupportedSectionTypeRule.Id] = UnsupportedSectionTypeRule,
+      [OptionalPropertyMustBeNullableRule.Id] = OptionalPropertyMustBeNullableRule,
+      [FileLocalTypeNotSupportedRule.Id] = FileLocalTypeNotSupportedRule
    };
 }

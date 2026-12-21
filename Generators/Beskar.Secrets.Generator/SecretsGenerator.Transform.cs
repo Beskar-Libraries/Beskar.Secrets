@@ -35,6 +35,16 @@ public sealed partial class SecretsGenerator
          return diagnostics.Build();
       }
 
+      if (HasModifier(typeSyntax.Modifiers, SyntaxKind.FileKeyword) || typeSymbol.IsFileLocal)
+      {
+         diagnostics.Add(
+            FileLocalTypeNotSupportedRule.Id,
+            typeSyntax.Identifier.GetLocation(),
+            typeSymbol.Name);
+
+         return diagnostics.Build();
+      }
+
       if (typeSyntax is not ClassDeclarationSyntax
          || typeSymbol.IsStatic
          || typeSymbol.IsAbstract
@@ -135,6 +145,12 @@ public sealed partial class SecretsGenerator
          var required = !TryGetNamedBool(attr, "Required", out var requiredFlag) || requiredFlag;
          var isNullable = propSymbol.NullableAnnotation == NullableAnnotation.Annotated;
 
+         if (!required && propSymbol.NullableAnnotation == NullableAnnotation.NotAnnotated)
+         {
+            diagnostics.Add(OptionalPropertyMustBeNullableRule.Id, propLocation, propSymbol.Name);
+            continue;
+         }
+
          properties.Add(new SecretPropertySpec(
             PropertyName: propSymbol.Name,
             SecretFullName: fullName,
@@ -147,11 +163,8 @@ public sealed partial class SecretsGenerator
          return diagnostics.Build();
       }
 
-      var ns = typeSymbol.ContainingNamespace.IsGlobalNamespace
-         ? null
-         : typeSymbol.ContainingNamespace.ToDisplayString();
-
-      var hintName = BuildHintName(ns, containingTypes, typeSymbol.Name);
+      var ns = FormatNamespace(typeSymbol.ContainingNamespace);
+      var hintName = BuildHintName(typeSymbol.ContainingNamespace, containingTypes, typeSymbol.Name);
       var modifiers = ResolveExtraModifiers(typeSyntax);
 
       var spec = new SecretSectionSpec(
@@ -164,6 +177,17 @@ public sealed partial class SecretsGenerator
          Properties: new SequenceArray<SecretPropertySpec>(properties.ToArray()));
 
       return diagnostics.Build(spec);
+   }
+
+   internal static string EscapeIdentifier(string identifier)
+   {
+      if (SyntaxFacts.GetKeywordKind(identifier) != SyntaxKind.None
+         || SyntaxFacts.GetContextualKeywordKind(identifier) != SyntaxKind.None)
+      {
+         return string.Concat("@", identifier);
+      }
+
+      return identifier;
    }
 
    internal static string EscapeStringLiteral(string value)
@@ -274,6 +298,14 @@ public sealed partial class SecretsGenerator
                typeSymbol.Name);
          }
 
+         if (HasModifier(parentSyntax.Modifiers, SyntaxKind.FileKeyword) || parentSymbol.IsFileLocal)
+         {
+            diagnostics.Add(
+               FileLocalTypeNotSupportedRule.Id,
+               parentSyntax.Identifier.GetLocation(),
+               parentSymbol.Name);
+         }
+
          var declarationName = FormatTypeDeclarationName(parentSymbol);
          var hintSegment = parentSymbol.Arity > 0
             ? string.Concat(parentSymbol.Name, "_", parentSymbol.Arity.ToString(CultureInfo.InvariantCulture))
@@ -296,12 +328,14 @@ public sealed partial class SecretsGenerator
 
    private static string FormatTypeDeclarationName(INamedTypeSymbol symbol)
    {
+      var escapedName = EscapeIdentifier(symbol.Name);
+
       if (symbol.TypeParameters.Length == 0)
       {
-         return symbol.Name;
+         return escapedName;
       }
 
-      var sb = new StringBuilder(symbol.Name);
+      var sb = new StringBuilder(escapedName);
       sb.Append('<');
 
       for (var i = 0; i < symbol.TypeParameters.Length; i++)
@@ -311,11 +345,49 @@ public sealed partial class SecretsGenerator
             sb.Append(", ");
          }
 
-         sb.Append(symbol.TypeParameters[i].Name);
+         sb.Append(EscapeIdentifier(symbol.TypeParameters[i].Name));
       }
 
       sb.Append('>');
       return sb.ToString();
+   }
+
+   private static string? FormatNamespace(INamespaceSymbol namespaceSymbol)
+   {
+      if (namespaceSymbol.IsGlobalNamespace)
+      {
+         return null;
+      }
+
+      var segments = CollectNamespaceSegments(namespaceSymbol);
+      var sb = new StringBuilder();
+
+      for (var i = 0; i < segments.Count; i++)
+      {
+         if (i > 0)
+         {
+            sb.Append('.');
+         }
+
+         sb.Append(EscapeIdentifier(segments[i]));
+      }
+
+      return sb.ToString();
+   }
+
+   private static List<string> CollectNamespaceSegments(INamespaceSymbol namespaceSymbol)
+   {
+      var segments = new List<string>();
+      var current = namespaceSymbol;
+
+      while (current is not null && !current.IsGlobalNamespace)
+      {
+         segments.Add(current.Name);
+         current = current.ContainingNamespace;
+      }
+
+      segments.Reverse();
+      return segments;
    }
 
    private static string FormatAccessibility(Accessibility accessibility)
@@ -369,14 +441,19 @@ public sealed partial class SecretsGenerator
       return ResolveExtraModifiers(syntax);
    }
 
-   private static string BuildHintName(string? ns, ContainingTypeSpec[] containingTypes, string typeName)
+   private static string BuildHintName(INamespaceSymbol namespaceSymbol, ContainingTypeSpec[] containingTypes, string typeName)
    {
       var sb = new StringBuilder();
 
-      if (!string.IsNullOrEmpty(ns))
+      if (!namespaceSymbol.IsGlobalNamespace)
       {
-         sb.Append(ns);
-         sb.Append('.');
+         var segments = CollectNamespaceSegments(namespaceSymbol);
+
+         for (var i = 0; i < segments.Count; i++)
+         {
+            sb.Append(segments[i]);
+            sb.Append('.');
+         }
       }
 
       for (var i = 0; i < containingTypes.Length; i++)

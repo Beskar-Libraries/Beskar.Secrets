@@ -24,7 +24,9 @@ public sealed class PassphraseKeyWrappingProvider : IKeyWrappingProvider, IDispo
    private const int MinPassphraseIterations = 1_000;
    private const int MaxPassphraseIterations = 10_000_000;
 
+   private readonly Lock _disposeGate = new();
    private readonly PinnedSecretBuffer _passphraseUtf8;
+   private readonly int _passphraseLength;
    private readonly int _iterations;
    private int _disposed;
 
@@ -54,6 +56,7 @@ public sealed class PassphraseKeyWrappingProvider : IKeyWrappingProvider, IDispo
          CryptographicOperations.ZeroMemory(utf8);
       }
 
+      _passphraseLength = byteCount;
       _iterations = iterations;
    }
 
@@ -79,7 +82,7 @@ public sealed class PassphraseKeyWrappingProvider : IKeyWrappingProvider, IDispo
       {
          RandomNumberGenerator.Fill(salt);
          RandomNumberGenerator.Fill(nonce);
-         Rfc2898DeriveBytes.Pbkdf2(_passphraseUtf8.AsSpan(), salt, kek, _iterations, HashAlgorithmName.SHA512);
+         DeriveKek(salt, _iterations, kek);
 
          var output = new byte[HeaderLength + plaintextKey.Length];
          BinaryPrimitives.WriteUInt32BigEndian(output.AsSpan(0, 4), WireMagic);
@@ -150,7 +153,7 @@ public sealed class PassphraseKeyWrappingProvider : IKeyWrappingProvider, IDispo
 
       try
       {
-         Rfc2898DeriveBytes.Pbkdf2(_passphraseUtf8.AsSpan(), salt, kek, iterations, HashAlgorithmName.SHA512);
+         DeriveKek(salt, iterations, kek);
 
          var aad = span[..(41 + AeadCipher.NonceSizeBytes)];
          var ciphertext = span.Slice(HeaderLength, cipherLen);
@@ -175,12 +178,37 @@ public sealed class PassphraseKeyWrappingProvider : IKeyWrappingProvider, IDispo
    /// <inheritdoc />
    public void Dispose()
    {
-      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      lock (_disposeGate)
       {
-         return;
-      }
+         if (_disposed != 0)
+         {
+            return;
+         }
 
-      _passphraseUtf8.Dispose();
+         Volatile.Write(ref _disposed, 1);
+         _passphraseUtf8.Dispose();
+      }
+   }
+
+   private void DeriveKek(ReadOnlySpan<byte> salt, int iterations, Span<byte> destination)
+   {
+      using var owner = _passphraseLength > 256 ? new SpanOwner<byte>(_passphraseLength, clearArray: true) : default;
+      var copy = _passphraseLength <= 256 ? stackalloc byte[_passphraseLength] : owner.Span;
+
+      try
+      {
+         lock (_disposeGate)
+         {
+            ThrowIfDisposed();
+            _passphraseUtf8.AsSpan().CopyTo(copy);
+         }
+
+         Rfc2898DeriveBytes.Pbkdf2(copy, salt, destination, iterations, HashAlgorithmName.SHA512);
+      }
+      finally
+      {
+         CryptographicOperations.ZeroMemory(copy);
+      }
    }
 
    private void ThrowIfDisposed()

@@ -9,6 +9,7 @@ internal sealed class SecretSectionRenderer(SourceProductionContext context, Sec
    : CodeRenderer(context)
 {
    private readonly SecretSectionSpec _spec = spec;
+   private readonly string _escapedTypeName = SecretsGenerator.EscapeIdentifier(spec.TypeName);
 
    protected override string Render()
    {
@@ -20,7 +21,6 @@ internal sealed class SecretSectionRenderer(SourceProductionContext context, Sec
       try
       {
          WriteHeader(ref writer);
-         WriteUsings(ref writer);
          writer.WriteNamespace(_spec.Namespace);
          WriteTypeDeclaration(ref writer);
 
@@ -40,24 +40,6 @@ internal sealed class SecretSectionRenderer(SourceProductionContext context, Sec
       writer.WriteEnableNullable(true);
    }
 
-   private void WriteUsings(ref CodeTextWriter writer)
-   {
-      writer.WriteUsing("System");
-      writer.WriteUsing("System.Collections.Generic");
-      writer.WriteUsing("System.Threading");
-      writer.WriteUsing("System.Threading.Tasks");
-      writer.WriteUsing("Beskar.Memory.Results");
-
-      if (HasOptionalProperty())
-      {
-         writer.WriteUsing("Beskar.Secrets.Contracts.Enums");
-      }
-
-      writer.WriteUsing("Beskar.Secrets.Contracts.Interfaces");
-      writer.WriteUsing("Beskar.Secrets.Contracts.Primitives");
-      writer.WriteLine();
-   }
-
    private void WriteTypeDeclaration(ref CodeTextWriter writer)
    {
       var containing = _spec.ContainingTypes;
@@ -72,7 +54,7 @@ internal sealed class SecretSectionRenderer(SourceProductionContext context, Sec
       }
 
       writer.WriteLineInterpolated(
-         $"{_spec.Accessibility} {_spec.Modifiers}partial class {_spec.TypeName} : IDisposable");
+         $"{_spec.Accessibility} {_spec.Modifiers}partial class {_escapedTypeName} : global::System.IDisposable");
       writer.OpenBody();
 
       writer.WriteLine("private int _secretsDisposed;");
@@ -82,11 +64,11 @@ internal sealed class SecretSectionRenderer(SourceProductionContext context, Sec
       writer.WriteLine();
 
       writer.WriteLine("/// <summary>Gets a value indicating whether this section and its secret leases have been disposed.</summary>");
-      writer.WriteLine("public bool IsDisposed => Volatile.Read(ref _secretsDisposed) != 0;");
+      writer.WriteLine("public bool IsDisposed => global::System.Threading.Volatile.Read(ref _secretsDisposed) != 0;");
       writer.WriteLine();
 
       writer.WriteLine("/// <summary>Gets the secret versions loaded into this section, keyed by full secret path.</summary>");
-      writer.WriteLine("public IReadOnlyDictionary<string, uint> LoadedVersions { get; private set; } = new Dictionary<string, uint>(StringComparer.Ordinal);");
+      writer.WriteLine("public global::System.Collections.Generic.IReadOnlyDictionary<string, uint> LoadedVersions { get; private set; } = new global::System.Collections.Generic.Dictionary<string, uint>(global::System.StringComparer.Ordinal);");
       writer.WriteLine();
 
       WriteLoadAsync(ref writer);
@@ -116,11 +98,11 @@ internal sealed class SecretSectionRenderer(SourceProductionContext context, Sec
 
       if (properties.Length == 0)
       {
-         writer.WriteLine("public static IReadOnlyList<string> SecretPaths { get; } = [];");
+         writer.WriteLine("public static global::System.Collections.Generic.IReadOnlyList<string> SecretPaths { get; } = [];");
          return;
       }
 
-      writer.WriteLine("public static IReadOnlyList<string> SecretPaths { get; } =");
+      writer.WriteLine("public static global::System.Collections.Generic.IReadOnlyList<string> SecretPaths { get; } =");
       writer.WriteLine("[");
       writer.UpIndent();
 
@@ -143,44 +125,44 @@ internal sealed class SecretSectionRenderer(SourceProductionContext context, Sec
 
       if (properties.Length == 0)
       {
-         writer.WriteLineInterpolated($"public static ValueTask<Result<{_spec.TypeName}, SecretError>> LoadAsync(");
+         writer.WriteLineInterpolated($"public static global::System.Threading.Tasks.ValueTask<global::Beskar.Memory.Results.Result<{_escapedTypeName}, global::Beskar.Secrets.Contracts.Primitives.SecretError>> LoadAsync(");
          writer.UpIndent();
-         writer.WriteLine("ISecretVault vault,");
-         writer.WriteLine("CancellationToken ct = default)");
+         writer.WriteLine("global::Beskar.Secrets.Contracts.Interfaces.ISecretVault vault,");
+         writer.WriteLine("global::System.Threading.CancellationToken ct = default)");
          writer.DownIndent();
          writer.OpenBody();
 
-         writer.WriteLine("ArgumentNullException.ThrowIfNull(vault);");
+         writer.WriteLine("global::System.ArgumentNullException.ThrowIfNull(vault);");
          writer.WriteLine("ct.ThrowIfCancellationRequested();");
          writer.WriteLine();
-         writer.WriteLineInterpolated($"var instance = new {_spec.TypeName}");
+         writer.WriteLineInterpolated($"var instance = new {_escapedTypeName}");
          writer.OpenBody();
-         writer.WriteLine("LoadedVersions = new Dictionary<string, uint>(StringComparer.Ordinal)");
+         writer.WriteLine("LoadedVersions = new global::System.Collections.Generic.Dictionary<string, uint>(global::System.StringComparer.Ordinal)");
          writer.CloseBodySemicolon();
          writer.WriteLine();
-         writer.WriteLineInterpolated($"return ValueTask.FromResult(new Result<{_spec.TypeName}, SecretError>(instance));");
+         writer.WriteLineInterpolated($"return global::System.Threading.Tasks.ValueTask.FromResult(new global::Beskar.Memory.Results.Result<{_escapedTypeName}, global::Beskar.Secrets.Contracts.Primitives.SecretError>(instance));");
 
          writer.CloseBody();
          return;
       }
 
-      writer.WriteLineInterpolated($"public static async ValueTask<Result<{_spec.TypeName}, SecretError>> LoadAsync(");
+      writer.WriteLineInterpolated($"public static async global::System.Threading.Tasks.ValueTask<global::Beskar.Memory.Results.Result<{_escapedTypeName}, global::Beskar.Secrets.Contracts.Primitives.SecretError>> LoadAsync(");
       writer.UpIndent();
-      writer.WriteLine("ISecretVault vault,");
-      writer.WriteLine("CancellationToken ct = default)");
+      writer.WriteLine("global::Beskar.Secrets.Contracts.Interfaces.ISecretVault vault,");
+      writer.WriteLine("global::System.Threading.CancellationToken ct = default)");
       writer.DownIndent();
       writer.OpenBody();
 
-      writer.WriteLine("ArgumentNullException.ThrowIfNull(vault);");
+      writer.WriteLine("global::System.ArgumentNullException.ThrowIfNull(vault);");
       writer.WriteLine();
 
       for (var i = 0; i < properties.Length; i++)
       {
-         writer.WriteLineInterpolated($"SecretLease? lease{i} = null;");
+         writer.WriteLineInterpolated($"global::Beskar.Secrets.Contracts.Primitives.SecretLease? lease{i} = null;");
       }
 
       writer.WriteLine();
-      writer.WriteLineInterpolated($"var versions = new Dictionary<string, uint>({properties.Length}, StringComparer.Ordinal);");
+      writer.WriteLineInterpolated($"var versions = new global::System.Collections.Generic.Dictionary<string, uint>({properties.Length}, global::System.StringComparer.Ordinal);");
       writer.WriteLine("var committed = false;");
       writer.WriteLine();
       writer.WriteLine("try");
@@ -208,7 +190,7 @@ internal sealed class SecretSectionRenderer(SourceProductionContext context, Sec
          }
          else
          {
-            writer.WriteLineInterpolated($"else if (read{i}.Error.Code != SecretErrorCode.NotFound)");
+            writer.WriteLineInterpolated($"else if (read{i}.Error.Code != global::Beskar.Secrets.Contracts.Enums.SecretErrorCode.NotFound)");
             writer.OpenBody();
             writer.WriteLineInterpolated($"return new(read{i}.Error);");
             writer.CloseBody();
@@ -217,14 +199,15 @@ internal sealed class SecretSectionRenderer(SourceProductionContext context, Sec
          writer.WriteLine();
       }
 
-      writer.WriteLineInterpolated($"var instance = new {_spec.TypeName}");
+      writer.WriteLineInterpolated($"var instance = new {_escapedTypeName}");
       writer.OpenBody();
 
       for (var i = 0; i < properties.Length; i++)
       {
          ref readonly var prop = ref properties[i];
+         var escapedProp = SecretsGenerator.EscapeIdentifier(prop.PropertyName);
          var suffix = prop.IsNullable ? string.Empty : "!";
-         writer.WriteLineInterpolated($"{prop.PropertyName} = lease{i}{suffix},");
+         writer.WriteLineInterpolated($"{escapedProp} = lease{i}{suffix},");
       }
 
       writer.WriteLine("LoadedVersions = versions");
@@ -252,10 +235,10 @@ internal sealed class SecretSectionRenderer(SourceProductionContext context, Sec
    private void WriteReloadAsync(ref CodeTextWriter writer)
    {
       writer.WriteLine("/// <summary>Reloads a fresh section snapshot from <paramref name=\"vault\"/> without mutating existing instances.</summary>");
-      writer.WriteLineInterpolated($"public static ValueTask<Result<{_spec.TypeName}, SecretError>> ReloadAsync(");
+      writer.WriteLineInterpolated($"public static global::System.Threading.Tasks.ValueTask<global::Beskar.Memory.Results.Result<{_escapedTypeName}, global::Beskar.Secrets.Contracts.Primitives.SecretError>> ReloadAsync(");
       writer.UpIndent();
-      writer.WriteLine("ISecretVault vault,");
-      writer.WriteLine("CancellationToken ct = default)");
+      writer.WriteLine("global::Beskar.Secrets.Contracts.Interfaces.ISecretVault vault,");
+      writer.WriteLine("global::System.Threading.CancellationToken ct = default)");
       writer.WriteLine("=> LoadAsync(vault, ct);");
       writer.DownIndent();
    }
@@ -276,7 +259,7 @@ internal sealed class SecretSectionRenderer(SourceProductionContext context, Sec
       writer.WriteLine("/// <summary>Deterministically disposes and zeroes every leased secret in this section.</summary>");
       writer.WriteLine("public void Dispose()");
       writer.OpenBody();
-      writer.WriteLine("if (Interlocked.Exchange(ref _secretsDisposed, 1) != 0)");
+      writer.WriteLine("if (global::System.Threading.Interlocked.Exchange(ref _secretsDisposed, 1) != 0)");
       writer.OpenBody();
       writer.WriteLine("return;");
       writer.CloseBody();
@@ -287,25 +270,11 @@ internal sealed class SecretSectionRenderer(SourceProductionContext context, Sec
 
          for (var i = 0; i < properties.Length; i++)
          {
-            writer.WriteLineInterpolated($"{properties[i].PropertyName}?.Dispose();");
+            var escapedProp = SecretsGenerator.EscapeIdentifier(properties[i].PropertyName);
+            writer.WriteLineInterpolated($"this.{escapedProp}?.Dispose();");
          }
       }
 
       writer.CloseBody();
-   }
-
-   private bool HasOptionalProperty()
-   {
-      var properties = _spec.Properties;
-
-      for (var i = 0; i < properties.Length; i++)
-      {
-         if (!properties[i].Required)
-         {
-            return true;
-         }
-      }
-
-      return false;
    }
 }

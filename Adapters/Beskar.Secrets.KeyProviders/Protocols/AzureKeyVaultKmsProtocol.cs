@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Text;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using Beskar.Memory.Owners;
 using Beskar.Memory.Results;
@@ -17,6 +18,11 @@ namespace Beskar.Secrets.KeyProviders.Protocols;
 /// </summary>
 public sealed class AzureKeyVaultKmsProtocol : IHttpKmsProtocol
 {
+   private static readonly JsonWriterOptions JsonOptions = new()
+   {
+      Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+   };
+
    private readonly Uri _wrapUri;
    private readonly Uri _unwrapUri;
    private readonly string _algorithm;
@@ -27,9 +33,10 @@ public sealed class AzureKeyVaultKmsProtocol : IHttpKmsProtocol
       string keyName,
       string keyVersion,
       string algorithm = "RSA-OAEP-256",
-      string apiVersion = "7.4")
+      string apiVersion = "7.4",
+      bool allowInsecureHttp = false)
    {
-      ArgumentNullException.ThrowIfNull(vaultUri);
+      KmsUriValidation.ValidateEndpointUri(vaultUri, allowInsecureHttp, nameof(vaultUri));
       ArgumentException.ThrowIfNullOrWhiteSpace(keyName);
       ArgumentException.ThrowIfNullOrWhiteSpace(keyVersion);
       ArgumentException.ThrowIfNullOrWhiteSpace(algorithm);
@@ -155,43 +162,30 @@ public sealed class AzureKeyVaultKmsProtocol : IHttpKmsProtocol
    private HttpRequestMessage BuildKeyOpRequest(Uri targetUri, ReadOnlySpan<byte> valueBytes, bool zeroPayloadOnDispose)
    {
       var encodedLen = Base64Url.GetEncodedLength(valueBytes.Length);
-      Span<byte> b64Url = encodedLen <= 512 ? stackalloc byte[encodedLen] : new byte[encodedLen];
+      using var b64Owner = encodedLen > 512 ? new SpanOwner<byte>(encodedLen, clearArray: true) : default;
+      var b64Url = encodedLen <= 512 ? stackalloc byte[encodedLen] : b64Owner.Span;
 
       try
       {
          Base64Url.EncodeToUtf8(valueBytes, b64Url, out _, out var written);
-         var rented = ArrayPool<byte>.Shared.Rent(written + (_algorithm.Length * 6) + 64);
+         using var buffer = new ZeroingBufferWriter(written + (_algorithm.Length * 2) + 64);
 
-         try
+         using (var json = new Utf8JsonWriter(buffer, JsonOptions))
          {
-            using var ms = new MemoryStream(rented, writable: true);
-
-            using (var json = new Utf8JsonWriter(ms))
-            {
-               json.WriteStartObject();
-               json.WriteString("alg"u8, _algorithm);
-               json.WriteString("value"u8, b64Url[..written]);
-               json.WriteEndObject();
-            }
-
-            var payload = rented.AsSpan(0, (int)ms.Position).ToArray();
-            var request = new HttpRequestMessage(HttpMethod.Post, targetUri)
-            {
-               Content = zeroPayloadOnDispose ? new ZeroingByteArrayContent(payload) : new ByteArrayContent(payload)
-            };
-
-            request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-            return request;
+            json.WriteStartObject();
+            json.WriteString("alg"u8, _algorithm);
+            json.WriteString("value"u8, b64Url[..written]);
+            json.WriteEndObject();
          }
-         finally
+
+         var payload = buffer.WrittenSpan.ToArray();
+         var request = new HttpRequestMessage(HttpMethod.Post, targetUri)
          {
-            if (zeroPayloadOnDispose)
-            {
-               CryptographicOperations.ZeroMemory(rented);
-            }
+            Content = zeroPayloadOnDispose ? new ZeroingByteArrayContent(payload) : new ByteArrayContent(payload)
+         };
 
-            ArrayPool<byte>.Shared.Return(rented);
-         }
+         request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+         return request;
       }
       finally
       {

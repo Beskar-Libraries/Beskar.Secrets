@@ -325,6 +325,161 @@ public sealed class KeyProvidersTests
       await Assert.That(() => new HttpKmsKeyWrappingProvider(new HttpClient(), null!)).Throws<ArgumentNullException>();
    }
 
+   [Test]
+   [Arguments(32)]
+   [Arguments(64)]
+   public async Task HttpKmsProtocolsEncodeBase64PlusHeavyKeysWithoutOverflowOrEscaping(int keyLength)
+   {
+      var key = new byte[keyLength];
+
+      for (var i = 0; i < key.Length; i++)
+      {
+         key[i] = (i % 3) switch
+         {
+            0 => 0xFB,
+            1 => 0xEF,
+            _ => 0xBE
+         };
+      }
+
+      var vault = new VaultTransitKmsProtocol(new Uri("https://vault.internal:8200"), "beskar-root");
+      var aws = new AwsKmsRestProtocol(new Uri("https://kms.eu-central-1.amazonaws.com"), "alias/beskar-root");
+      var azure = new AzureKeyVaultKmsProtocol(new Uri("https://beskar.vault.azure.net"), "root-kek", "v1");
+
+      using var vaultReq = vault.CreateWrapRequest(key);
+      var vaultBody = await vaultReq.Content!.ReadAsStringAsync();
+      await Assert.That(vaultBody.Contains("\\u002B", StringComparison.Ordinal)).IsFalse();
+      using var vaultDoc = JsonDocument.Parse(vaultBody);
+      await Assert.That(Convert.FromBase64String(vaultDoc.RootElement.GetProperty("plaintext").GetString()!).SequenceEqual(key)).IsTrue();
+
+      using var awsReq = aws.CreateWrapRequest(key);
+      var awsBody = await awsReq.Content!.ReadAsStringAsync();
+      await Assert.That(awsBody.Contains("\\u002B", StringComparison.Ordinal)).IsFalse();
+      using var awsDoc = JsonDocument.Parse(awsBody);
+      await Assert.That(Convert.FromBase64String(awsDoc.RootElement.GetProperty("Plaintext").GetString()!).SequenceEqual(key)).IsTrue();
+
+      using var azureReq = azure.CreateWrapRequest(key);
+      var azureBody = await azureReq.Content!.ReadAsStringAsync();
+      using var azureDoc = JsonDocument.Parse(azureBody);
+      await Assert.That(Base64Url.DecodeFromChars(azureDoc.RootElement.GetProperty("value").GetString()!).SequenceEqual(key)).IsTrue();
+   }
+
+   [Test]
+   public async Task HttpKmsProtocolsEnforceHttpsByDefaultAndSanitizeVaultTransitMount()
+   {
+      await Assert.That(() => new VaultTransitKmsProtocol(new Uri("http://vault.internal:8200"), "beskar-root")).Throws<ArgumentException>();
+      await Assert.That(() => new AwsKmsRestProtocol(new Uri("http://kms.local:4566"), "alias/beskar-root")).Throws<ArgumentException>();
+      await Assert.That(() => new AzureKeyVaultKmsProtocol(new Uri("http://vault.local:8443"), "root-kek", "v1")).Throws<ArgumentException>();
+      await Assert.That(() => new VaultTransitKmsProtocol(new Uri("ftp://vault.internal"), "beskar-root")).Throws<ArgumentException>();
+      await Assert.That(() => new VaultTransitKmsProtocol(new Uri("https://vault.internal:8200"), "beskar-root", "../sys/raw")).Throws<ArgumentException>();
+      await Assert.That(() => new VaultTransitKmsProtocol(new Uri("https://vault.internal:8200"), "beskar-root", "transit//evil")).Throws<ArgumentException>();
+      await Assert.That(() => new VaultTransitKmsProtocol(new Uri("https://vault.internal:8200"), "beskar-root", "transit?x=1")).Throws<ArgumentException>();
+      await Assert.That(() => new VaultTransitKmsProtocol(new Uri("ftp://vault.internal"), "beskar-root", allowInsecureHttp: true)).Throws<ArgumentException>();
+
+      var devVault = new VaultTransitKmsProtocol(new Uri("http://127.0.0.1:8200"), "beskar-root", "nested/transit", allowInsecureHttp: true);
+      using var devReq = devVault.CreateWrapRequest(new byte[32]);
+      await Assert.That(devReq.RequestUri!.AbsoluteUri).IsEqualTo("http://127.0.0.1:8200/v1/nested/transit/encrypt/beskar-root");
+
+      var devAws = new AwsKmsRestProtocol(new Uri("http://127.0.0.1:4566"), "alias/dev", allowInsecureHttp: true);
+      using var devAwsReq = devAws.CreateWrapRequest(new byte[32]);
+      await Assert.That(devAwsReq.RequestUri!.AbsoluteUri).IsEqualTo("http://127.0.0.1:4566/");
+
+      var devAzure = new AzureKeyVaultKmsProtocol(new Uri("http://127.0.0.1:8443"), "k", "v1", allowInsecureHttp: true);
+      using var devAzureReq = devAzure.CreateWrapRequest(new byte[32]);
+      await Assert.That(devAzureReq.RequestUri!.Scheme).IsEqualTo("http");
+   }
+
+   [Test]
+   public async Task HttpKmsProviderMapsTransportFailuresAndRejectsOversizedResponses()
+   {
+      var protocol = new VaultTransitKmsProtocol(new Uri("https://vault.internal:8200"), "beskar-root");
+
+      using var failingHandler = new ThrowingHttpMessageHandler(() => new HttpRequestException("connection refused"));
+      using var failingClient = new HttpClient(failingHandler);
+      var failingProvider = new HttpKmsKeyWrappingProvider(failingClient, protocol);
+
+      var wrapNetErr = await failingProvider.WrapKeyAsync(new byte[32]);
+      var unwrapNetErr = await failingProvider.UnwrapKeyAsync("vault:v1:abc"u8.ToArray());
+
+      await Assert.That(wrapNetErr.Failed).IsTrue();
+      await Assert.That(wrapNetErr.Error.Code).IsEqualTo(SecretErrorCode.StorageFailure);
+      await Assert.That(unwrapNetErr.Failed).IsTrue();
+      await Assert.That(unwrapNetErr.Error.Code).IsEqualTo(SecretErrorCode.StorageFailure);
+
+      using var timeoutHandler = new ThrowingHttpMessageHandler(() => new TaskCanceledException("request timed out"));
+      using var timeoutClient = new HttpClient(timeoutHandler);
+      var timeoutProvider = new HttpKmsKeyWrappingProvider(timeoutClient, protocol);
+
+      var wrapTimeout = await timeoutProvider.WrapKeyAsync(new byte[32]);
+      await Assert.That(wrapTimeout.Failed).IsTrue();
+      await Assert.That(wrapTimeout.Error.Code).IsEqualTo(SecretErrorCode.StorageFailure);
+
+      var oversizedBody = "{\"data\":{\"ciphertext\":\"" + new string('A', 128 * 1024) + "\"}}";
+      using var hugeHandler = new StubKmsHttpMessageHandler((_, _) => (HttpStatusCode.OK, oversizedBody));
+      using var hugeClient = new HttpClient(hugeHandler);
+      var hugeProvider = new HttpKmsKeyWrappingProvider(hugeClient, protocol);
+
+      var wrapOversized = await hugeProvider.WrapKeyAsync(new byte[32]);
+      var unwrapOversized = await hugeProvider.UnwrapKeyAsync("vault:v1:abc"u8.ToArray());
+
+      await Assert.That(wrapOversized.Failed).IsTrue();
+      await Assert.That(wrapOversized.Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+      await Assert.That(unwrapOversized.Failed).IsTrue();
+      await Assert.That(unwrapOversized.Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+   }
+
+   [Test]
+   public async Task AutoUnsealRootKeyProviderRejectsOversizedBlobAndMapsStorageErrors()
+   {
+      var dir = Path.Combine(Path.GetTempPath(), $"bsk-autounseal-bounds-{Guid.NewGuid():N}");
+      Directory.CreateDirectory(dir);
+      var oversizedPath = Path.Combine(dir, "oversized.sealed");
+      var lockedPath = Path.Combine(dir, "locked.sealed");
+
+      try
+      {
+         using var wrapper = new PassphraseKeyWrappingProvider("cluster-kms-pass", iterations: 1_000);
+         await File.WriteAllBytesAsync(oversizedPath, new byte[128 * 1024]);
+
+         var oversizedProvider = AutoUnsealRootKeyProvider.OpenExisting(oversizedPath, wrapper);
+         var oversizedResult = await oversizedProvider.LoadRootKeyAsync();
+
+         await Assert.That(oversizedResult.Failed).IsTrue();
+         await Assert.That(oversizedResult.Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+
+         await File.WriteAllBytesAsync(lockedPath, new byte[64]);
+
+         using (var exclusive = new FileStream(lockedPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+         {
+            var lockedProvider = AutoUnsealRootKeyProvider.OpenExisting(lockedPath, wrapper);
+            var lockedResult = await lockedProvider.LoadRootKeyAsync();
+
+            await Assert.That(lockedResult.Failed).IsTrue();
+            await Assert.That(lockedResult.Error.Code).IsEqualTo(SecretErrorCode.StorageFailure);
+         }
+      }
+      finally
+      {
+         if (Directory.Exists(dir))
+         {
+            Directory.Delete(dir, recursive: true);
+         }
+      }
+   }
+
+   private sealed class ThrowingHttpMessageHandler : HttpMessageHandler
+   {
+      private readonly Func<Exception> _exceptionFactory;
+
+      public ThrowingHttpMessageHandler(Func<Exception> exceptionFactory)
+      {
+         _exceptionFactory = exceptionFactory;
+      }
+
+      protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+         => Task.FromException<HttpResponseMessage>(_exceptionFactory());
+   }
+
    private sealed class DelegateRootKeyProvider : IRootKeyProvider
    {
       private readonly Func<Result<SecretLease, SecretError>> _func;

@@ -16,6 +16,7 @@ namespace Beskar.Secrets.KeyProviders.Providers;
 public sealed class AutoUnsealRootKeyProvider : IRootKeyProvider
 {
    private const int MaxLockWaitAttempts = 100;
+   private const int MaxWrappedKeyFileBytes = 64 * 1024;
 
    private readonly string _wrappedKeyFilePath;
    private readonly IKeyWrappingProvider _wrappingProvider;
@@ -77,59 +78,134 @@ public sealed class AutoUnsealRootKeyProvider : IRootKeyProvider
          return new(SecretError.NotFound(_wrappedKeyFilePath));
       }
 
-      var directory = Path.GetDirectoryName(Path.GetFullPath(_wrappedKeyFilePath));
-
-      if (!string.IsNullOrEmpty(directory))
-      {
-         Directory.CreateDirectory(directory);
-      }
-
-      var lockPath = $"{_wrappedKeyFilePath}.init.lock";
-      await using var initLock = await AcquireExclusiveInitLockAsync(lockPath, ct).ConfigureAwait(false);
-
       try
       {
-         if (File.Exists(_wrappedKeyFilePath))
+         var directory = Path.GetDirectoryName(Path.GetFullPath(_wrappedKeyFilePath));
+
+         if (!string.IsNullOrEmpty(directory))
          {
-            return await ReadAndUnwrapAsync(ct).ConfigureAwait(false);
+            Directory.CreateDirectory(directory);
          }
 
-         var freshKey = SecretLease.CreateRandom(AeadCipher.KeySizeBytes);
+         var lockPath = $"{_wrappedKeyFilePath}.init.lock";
+         await using var initLock = await AcquireExclusiveInitLockAsync(lockPath, ct).ConfigureAwait(false);
 
          try
          {
-            var wrapResult = await _wrappingProvider.WrapKeyAsync(freshKey.AsMemory(), ct).ConfigureAwait(false);
+            if (File.Exists(_wrappedKeyFilePath))
+            {
+               return await ReadAndUnwrapAsync(ct).ConfigureAwait(false);
+            }
 
-            if (wrapResult.Failed)
+            var freshKey = SecretLease.CreateRandom(AeadCipher.KeySizeBytes);
+
+            try
+            {
+               var wrapResult = await _wrappingProvider.WrapKeyAsync(freshKey.AsMemory(), ct).ConfigureAwait(false);
+
+               if (wrapResult.Failed)
+               {
+                  freshKey.Dispose();
+                  return new(wrapResult.Error);
+               }
+
+               if (TryWriteCreateNewAtomic(_wrappedKeyFilePath, wrapResult.Success!))
+               {
+                  return new(freshKey);
+               }
+
+               freshKey.Dispose();
+               return await ReadAndUnwrapAsync(ct).ConfigureAwait(false);
+            }
+            catch
             {
                freshKey.Dispose();
-               return new(wrapResult.Error);
+               throw;
             }
-
-            if (TryWriteCreateNewAtomic(_wrappedKeyFilePath, wrapResult.Success!))
-            {
-               return new(freshKey);
-            }
-
-            freshKey.Dispose();
-            return await ReadAndUnwrapAsync(ct).ConfigureAwait(false);
          }
-         catch
+         finally
          {
-            freshKey.Dispose();
-            throw;
+            if (!OperatingSystem.IsWindows())
+            {
+               if (File.Exists(_wrappedKeyFilePath))
+               {
+                  TryDeleteQuietly(lockPath);
+               }
+
+               await initLock.DisposeAsync().ConfigureAwait(false);
+            }
+            else
+            {
+               await initLock.DisposeAsync().ConfigureAwait(false);
+               TryDeleteQuietly(lockPath);
+            }
          }
       }
-      finally
+      catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
       {
-         await initLock.DisposeAsync().ConfigureAwait(false);
-         TryDeleteQuietly(lockPath);
+         return new(SecretError.StorageFailure($"Failed to initialize or read auto-unseal root key: {ex.Message}"));
       }
    }
 
    private async ValueTask<Result<SecretLease, SecretError>> ReadAndUnwrapAsync(CancellationToken ct)
    {
-      var wrappedBytes = await File.ReadAllBytesAsync(_wrappedKeyFilePath, ct).ConfigureAwait(false);
+      byte[] wrappedBytes;
+
+      try
+      {
+         await using var stream = new FileStream(
+            _wrappedKeyFilePath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            bufferSize: 4096,
+            useAsync: true);
+
+         if (stream.CanSeek && stream.Length > MaxWrappedKeyFileBytes)
+         {
+            return new(SecretError.CorruptedData("Wrapped root key blob exceeds maximum supported size."));
+         }
+
+         var buffer = new byte[MaxWrappedKeyFileBytes + 1];
+         var totalRead = 0;
+
+         while (totalRead < buffer.Length)
+         {
+            var read = await stream.ReadAsync(buffer.AsMemory(totalRead), ct).ConfigureAwait(false);
+
+            if (read == 0)
+            {
+               break;
+            }
+
+            totalRead += read;
+         }
+
+         if (totalRead == 0)
+         {
+            return new(SecretError.CorruptedData("Wrapped root key blob file is empty."));
+         }
+
+         if (totalRead > MaxWrappedKeyFileBytes)
+         {
+            return new(SecretError.CorruptedData("Wrapped root key blob exceeds maximum supported size."));
+         }
+
+         wrappedBytes = buffer.AsSpan(0, totalRead).ToArray();
+      }
+      catch (FileNotFoundException)
+      {
+         return new(SecretError.NotFound(_wrappedKeyFilePath));
+      }
+      catch (DirectoryNotFoundException)
+      {
+         return new(SecretError.NotFound(_wrappedKeyFilePath));
+      }
+      catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+      {
+         return new(SecretError.StorageFailure($"Failed to read wrapped root key blob: {ex.Message}"));
+      }
+
       var unwrapResult = await _wrappingProvider.UnwrapKeyAsync(wrappedBytes, ct).ConfigureAwait(false);
 
       if (unwrapResult.Failed)

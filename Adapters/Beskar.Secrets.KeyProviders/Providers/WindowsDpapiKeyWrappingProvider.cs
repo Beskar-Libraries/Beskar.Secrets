@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using Beskar.Memory.Owners;
 using Beskar.Memory.Results;
 using Beskar.Secrets.Contracts.Enums;
 using Beskar.Secrets.Contracts.Interfaces;
@@ -19,8 +20,10 @@ public sealed unsafe class WindowsDpapiKeyWrappingProvider : IKeyWrappingProvide
    private const uint CryptProtectUiForbidden = 0x01;
    private const uint CryptProtectLocalMachine = 0x04;
 
+   private readonly Lock _disposeGate = new();
    private readonly DpapiScope _scope;
    private readonly PinnedSecretBuffer? _entropy;
+   private readonly int _entropyLength;
    private int _disposed;
 
    /// <summary>Initializes a new <see cref="WindowsDpapiKeyWrappingProvider"/>.</summary>
@@ -36,6 +39,7 @@ public sealed unsafe class WindowsDpapiKeyWrappingProvider : IKeyWrappingProvide
       }
 
       _scope = scope;
+      _entropyLength = optionalEntropy.Length;
       _entropy = optionalEntropy.IsEmpty ? null : PinnedSecretBuffer.CopyFrom(optionalEntropy, attemptOsLock: true);
    }
 
@@ -60,12 +64,20 @@ public sealed unsafe class WindowsDpapiKeyWrappingProvider : IKeyWrappingProvide
 
       var flags = CryptProtectUiForbidden | (_scope == DpapiScope.LocalMachine ? CryptProtectLocalMachine : 0u);
       var inputSpan = plaintextKey.Span;
-      var entropySpan = _entropy is not null ? _entropy.AsSpan() : [];
+
+      using var entropyOwner = _entropyLength > 256 ? new SpanOwner<byte>(_entropyLength, clearArray: true) : default;
+      var entropySpan = _entropyLength == 0
+         ? Span<byte>.Empty
+         : _entropyLength <= 256
+            ? stackalloc byte[_entropyLength]
+            : entropyOwner.Span;
 
       DataBlob outputBlob = default;
 
       try
       {
+         CopyEntropyLocked(entropySpan);
+
          fixed (byte* inputPtr = inputSpan)
          fixed (byte* entropyPtr = entropySpan)
          {
@@ -93,6 +105,11 @@ public sealed unsafe class WindowsDpapiKeyWrappingProvider : IKeyWrappingProvide
       }
       finally
       {
+         if (!entropySpan.IsEmpty)
+         {
+            CryptographicOperations.ZeroMemory(entropySpan);
+         }
+
          if (outputBlob.Data != null)
          {
             LocalFree(outputBlob.Data);
@@ -120,12 +137,19 @@ public sealed unsafe class WindowsDpapiKeyWrappingProvider : IKeyWrappingProvide
       }
 
       var inputSpan = wrappedKeyBlob.Span;
-      var entropySpan = _entropy is not null ? _entropy.AsSpan() : [];
+      using var entropyOwner = _entropyLength > 256 ? new SpanOwner<byte>(_entropyLength, clearArray: true) : default;
+      var entropySpan = _entropyLength == 0
+         ? Span<byte>.Empty
+         : _entropyLength <= 256
+            ? stackalloc byte[_entropyLength]
+            : entropyOwner.Span;
 
       DataBlob outputBlob = default;
 
       try
       {
+         CopyEntropyLocked(entropySpan);
+
          fixed (byte* inputPtr = inputSpan)
          fixed (byte* entropyPtr = entropySpan)
          {
@@ -154,6 +178,11 @@ public sealed unsafe class WindowsDpapiKeyWrappingProvider : IKeyWrappingProvide
       }
       finally
       {
+         if (!entropySpan.IsEmpty)
+         {
+            CryptographicOperations.ZeroMemory(entropySpan);
+         }
+
          if (outputBlob.Data != null)
          {
             CryptographicOperations.ZeroMemory(new Span<byte>(outputBlob.Data, outputBlob.Size));
@@ -165,12 +194,29 @@ public sealed unsafe class WindowsDpapiKeyWrappingProvider : IKeyWrappingProvide
    /// <inheritdoc />
    public void Dispose()
    {
-      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      lock (_disposeGate)
       {
-         return;
-      }
+         if (_disposed != 0)
+         {
+            return;
+         }
 
-      _entropy?.Dispose();
+         Volatile.Write(ref _disposed, 1);
+         _entropy?.Dispose();
+      }
+   }
+
+   private void CopyEntropyLocked(Span<byte> destination)
+   {
+      lock (_disposeGate)
+      {
+         ThrowIfDisposed();
+
+         if (_entropy is not null && !destination.IsEmpty)
+         {
+            _entropy.AsSpan().CopyTo(destination);
+         }
+      }
    }
 
    private void ThrowIfDisposed()

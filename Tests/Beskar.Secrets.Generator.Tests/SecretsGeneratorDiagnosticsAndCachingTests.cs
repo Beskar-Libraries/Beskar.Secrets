@@ -314,6 +314,80 @@ public sealed class SecretsGeneratorDiagnosticsAndCachingTests
       }
    }
 
+   [Test]
+   public async Task GeneratorCompilesWithCompetingLocalTypeNamesAndEscapedKeywordIdentifiers()
+   {
+      var source = """
+         using Beskar.Secrets.Contracts.Attributes;
+         using Beskar.Secrets.Contracts.Primitives;
+
+         namespace @namespace.@event;
+
+         public sealed class Result<T1, T2>
+         {
+            public Result(int unused)
+            {
+               _ = unused;
+            }
+         }
+
+         public sealed class Dictionary<TKey, TValue>
+         {
+            public Dictionary(int unused)
+            {
+               _ = unused;
+            }
+         }
+
+         public partial class @class<@in>
+         {
+            [SecretSection("billing")]
+            public sealed partial class @event
+            {
+               [SecretProperty("primary")]
+               public SecretLease @default { get; private set; } = null!;
+
+               [SecretProperty("secondary", Required = false)]
+               public SecretLease? @params { get; private set; }
+            }
+         }
+         """;
+
+      var compilation = CreateCompilation([CSharpSyntaxTree.ParseText(source)]);
+      var driver = CSharpGeneratorDriver.Create(new SecretsGenerator());
+      driver.RunGeneratorsAndUpdateCompilation(compilation, out var updatedCompilation, out var genDiagnostics);
+
+      var compileDiagnostics = updatedCompilation.GetDiagnostics()
+         .Where(static d => d.Severity >= DiagnosticSeverity.Warning)
+         .ToList();
+
+      await Assert.That(genDiagnostics.Length).IsEqualTo(0);
+      await Assert.That(compileDiagnostics.Count).IsEqualTo(0);
+   }
+
+   [Test]
+   [Arguments("BSKSEC008", "namespace InvalidEdge; [SecretSection(\"opt\")] public sealed partial class OptionalNonNull { [SecretProperty(\"a\", Required = false)] public SecretLease A { get; private set; } = null!; }")]
+   [Arguments("BSKSEC009", "namespace InvalidEdge; [SecretSection(\"file\")] file sealed partial class FileScopedSecrets { [SecretProperty(\"a\")] public SecretLease A { get; private set; } = null!; }")]
+   [Arguments("BSKSEC009", "namespace InvalidEdge; file partial class FileOuter { [SecretSection(\"file\")] public sealed partial class Inner { [SecretProperty(\"a\")] public SecretLease A { get; private set; } = null!; } }")]
+   public async Task GeneratorEmitsDiagnosticsForFileLocalSectionAndNonNullableOptionalProperty(
+      string expectedDiagnosticId,
+      string declaration)
+   {
+      var source = $$"""
+         using Beskar.Secrets.Contracts.Attributes;
+         using Beskar.Secrets.Contracts.Primitives;
+
+         {{declaration}}
+         """;
+
+      var compilation = CreateCompilation([CSharpSyntaxTree.ParseText(source)]);
+      var driver = CSharpGeneratorDriver.Create(new SecretsGenerator());
+      var runResult = driver.RunGenerators(compilation).GetRunResult();
+
+      await Assert.That(runResult.Diagnostics.Any(d => d.Id == expectedDiagnosticId && d.Severity == DiagnosticSeverity.Error)).IsTrue();
+      await Assert.That(runResult.GeneratedTrees.Length).IsEqualTo(0);
+   }
+
    private static void AssertNoForbiddenPipelineObjects(object? value, HashSet<object> visited)
    {
       if (value is null)

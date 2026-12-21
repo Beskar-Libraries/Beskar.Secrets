@@ -6,6 +6,7 @@ using Beskar.Secrets.Contracts.Interfaces;
 using Beskar.Secrets.Contracts.Primitives;
 using Beskar.Secrets.Diagnostics;
 using Beskar.Secrets.KeyProviders.Interfaces;
+using Beskar.Secrets.KeyProviders.Protocols;
 
 namespace Beskar.Secrets.KeyProviders.Providers;
 
@@ -16,6 +17,9 @@ namespace Beskar.Secrets.KeyProviders.Providers;
 /// </summary>
 public sealed class HttpKmsKeyWrappingProvider : IKeyWrappingProvider
 {
+   private const int MaxResponseBodyBytes = 64 * 1024;
+   private const int ReadChunkSize = 4096;
+
    private readonly HttpClient _httpClient;
    private readonly IHttpKmsProtocol _protocol;
    private readonly Func<HttpRequestMessage, CancellationToken, ValueTask>? _authenticateRequest;
@@ -51,17 +55,40 @@ public sealed class HttpKmsKeyWrappingProvider : IKeyWrappingProvider
          await _authenticateRequest(request, ct).ConfigureAwait(false);
       }
 
-      using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+      HttpResponseMessage response;
 
-      if (!response.IsSuccessStatusCode)
+      try
       {
-         SecretMetrics.RecordAuthFailure("kms_wrap_http_error");
-         return new(SecretError.AuthenticationFailed(
-            $"Remote KMS wrap request failed with HTTP {((int)response.StatusCode).ToString(CultureInfo.InvariantCulture)}."));
+         response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+      }
+      catch (HttpRequestException ex)
+      {
+         return new(SecretError.StorageFailure($"Remote KMS wrap request failed: {ex.Message}"));
+      }
+      catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+      {
+         return new(SecretError.StorageFailure("Remote KMS wrap request timed out."));
       }
 
-      var body = await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
-      return _protocol.ParseWrapResponse(body);
+      using (response)
+      {
+         if (!response.IsSuccessStatusCode)
+         {
+            SecretMetrics.RecordAuthFailure("kms_wrap_http_error");
+            return new(SecretError.AuthenticationFailed(
+               $"Remote KMS wrap request failed with HTTP {((int)response.StatusCode).ToString(CultureInfo.InvariantCulture)}."));
+         }
+
+         using var bodyWriter = new ZeroingBufferWriter(512);
+         var readResult = await ReadBoundedResponseAsync(response.Content, bodyWriter, ct).ConfigureAwait(false);
+
+         if (readResult.Failed)
+         {
+            return new(readResult.Error);
+         }
+
+         return _protocol.ParseWrapResponse(bodyWriter.WrittenSpan);
+      }
    }
 
    /// <inheritdoc />
@@ -81,25 +108,90 @@ public sealed class HttpKmsKeyWrappingProvider : IKeyWrappingProvider
          await _authenticateRequest(request, ct).ConfigureAwait(false);
       }
 
-      using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
-
-      if (!response.IsSuccessStatusCode)
-      {
-         SecretMetrics.RecordAuthFailure("kms_unwrap_http_error");
-         return new(SecretError.Create(
-            SecretErrorCode.InvalidUnsealKey,
-            $"Remote KMS unwrap request failed with HTTP {((int)response.StatusCode).ToString(CultureInfo.InvariantCulture)}."));
-      }
-
-      var body = await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+      HttpResponseMessage response;
 
       try
       {
-         return _protocol.ParseUnwrapResponse(body);
+         response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
       }
-      finally
+      catch (HttpRequestException ex)
       {
-         CryptographicOperations.ZeroMemory(body);
+         return new(SecretError.StorageFailure($"Remote KMS unwrap request failed: {ex.Message}"));
+      }
+      catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+      {
+         return new(SecretError.StorageFailure("Remote KMS unwrap request timed out."));
+      }
+
+      using (response)
+      {
+         if (!response.IsSuccessStatusCode)
+         {
+            SecretMetrics.RecordAuthFailure("kms_unwrap_http_error");
+            return new(SecretError.Create(
+               SecretErrorCode.InvalidUnsealKey,
+               $"Remote KMS unwrap request failed with HTTP {((int)response.StatusCode).ToString(CultureInfo.InvariantCulture)}."));
+         }
+
+         using var bodyWriter = new ZeroingBufferWriter(512);
+         var readResult = await ReadBoundedResponseAsync(response.Content, bodyWriter, ct).ConfigureAwait(false);
+
+         if (readResult.Failed)
+         {
+            return new(readResult.Error);
+         }
+
+         return _protocol.ParseUnwrapResponse(bodyWriter.WrittenSpan);
+      }
+   }
+
+   private static async ValueTask<VoidResult<SecretError>> ReadBoundedResponseAsync(
+      HttpContent content,
+      ZeroingBufferWriter writer,
+      CancellationToken ct)
+   {
+      if (content.Headers.ContentLength is > MaxResponseBodyBytes)
+      {
+         return new(SecretError.CorruptedData("Remote KMS response exceeds maximum supported size."));
+      }
+
+      try
+      {
+         await using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+         var totalRead = 0;
+
+         while (true)
+         {
+            var remainingAllowed = MaxResponseBodyBytes - totalRead;
+            var toRequest = Math.Min(ReadChunkSize, remainingAllowed + 1);
+            var mem = writer.GetMemory(toRequest)[..toRequest];
+            var bytesRead = await stream.ReadAsync(mem, ct).ConfigureAwait(false);
+
+            if (bytesRead == 0)
+            {
+               return new();
+            }
+
+            writer.Advance(bytesRead);
+            totalRead += bytesRead;
+
+            if (totalRead > MaxResponseBodyBytes)
+            {
+               return new(SecretError.CorruptedData("Remote KMS response exceeds maximum supported size."));
+            }
+         }
+      }
+      catch (HttpRequestException ex)
+      {
+         return new(SecretError.StorageFailure($"Failed reading remote KMS response: {ex.Message}"));
+      }
+      catch (IOException ex)
+      {
+         return new(SecretError.StorageFailure($"Failed reading remote KMS response: {ex.Message}"));
+      }
+      catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+      {
+         return new(SecretError.StorageFailure("Timed out reading remote KMS response."));
       }
    }
 }

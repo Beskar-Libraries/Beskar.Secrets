@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Text;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using Beskar.Memory.Owners;
 using Beskar.Memory.Results;
@@ -17,13 +18,18 @@ namespace Beskar.Secrets.KeyProviders.Protocols;
 /// </summary>
 public sealed class AwsKmsRestProtocol : IHttpKmsProtocol
 {
+   private static readonly JsonWriterOptions JsonOptions = new()
+   {
+      Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+   };
+
    private readonly Uri _kmsEndpoint;
    private readonly string _keyId;
 
    /// <summary>Initializes a new <see cref="AwsKmsRestProtocol"/>.</summary>
-   public AwsKmsRestProtocol(Uri kmsEndpoint, string keyId)
+   public AwsKmsRestProtocol(Uri kmsEndpoint, string keyId, bool allowInsecureHttp = false)
    {
-      ArgumentNullException.ThrowIfNull(kmsEndpoint);
+      KmsUriValidation.ValidateEndpointUri(kmsEndpoint, allowInsecureHttp, nameof(kmsEndpoint));
       ArgumentException.ThrowIfNullOrWhiteSpace(keyId);
 
       _kmsEndpoint = kmsEndpoint;
@@ -34,40 +40,31 @@ public sealed class AwsKmsRestProtocol : IHttpKmsProtocol
    public HttpRequestMessage CreateWrapRequest(ReadOnlySpan<byte> plaintextKey)
    {
       var b64Len = Base64.GetMaxEncodedToUtf8Length(plaintextKey.Length);
-      Span<byte> b64 = b64Len <= 128 ? stackalloc byte[b64Len] : new byte[b64Len];
+      using var b64Owner = b64Len > 128 ? new SpanOwner<byte>(b64Len, clearArray: true) : default;
+      var b64 = b64Len <= 128 ? stackalloc byte[b64Len] : b64Owner.Span;
 
       try
       {
          Base64.EncodeToUtf8(plaintextKey, b64, out _, out var written);
-         var rented = ArrayPool<byte>.Shared.Rent(written + (_keyId.Length * 6) + 64);
+         using var buffer = new ZeroingBufferWriter(written + (_keyId.Length * 2) + 64);
 
-         try
+         using (var json = new Utf8JsonWriter(buffer, JsonOptions))
          {
-            using var ms = new MemoryStream(rented, writable: true);
-
-            using (var json = new Utf8JsonWriter(ms))
-            {
-               json.WriteStartObject();
-               json.WriteString("KeyId"u8, _keyId);
-               json.WriteString("Plaintext"u8, b64[..written]);
-               json.WriteEndObject();
-            }
-
-            var payload = rented.AsSpan(0, (int)ms.Position).ToArray();
-            var request = new HttpRequestMessage(HttpMethod.Post, _kmsEndpoint)
-            {
-               Content = new ZeroingByteArrayContent(payload)
-            };
-
-            request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/x-amz-json-1.1");
-            request.Headers.TryAddWithoutValidation("X-Amz-Target", "TrentService.Encrypt");
-            return request;
+            json.WriteStartObject();
+            json.WriteString("KeyId"u8, _keyId);
+            json.WriteString("Plaintext"u8, b64[..written]);
+            json.WriteEndObject();
          }
-         finally
+
+         var payload = buffer.WrittenSpan.ToArray();
+         var request = new HttpRequestMessage(HttpMethod.Post, _kmsEndpoint)
          {
-            CryptographicOperations.ZeroMemory(rented);
-            ArrayPool<byte>.Shared.Return(rented);
-         }
+            Content = new ZeroingByteArrayContent(payload)
+         };
+
+         request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/x-amz-json-1.1");
+         request.Headers.TryAddWithoutValidation("X-Amz-Target", "TrentService.Encrypt");
+         return request;
       }
       finally
       {
@@ -109,9 +106,9 @@ public sealed class AwsKmsRestProtocol : IHttpKmsProtocol
       Span<byte> b64 = b64Len <= 512 ? stackalloc byte[b64Len] : new byte[b64Len];
 
       Base64.EncodeToUtf8(wrappedKeyBlob, b64, out _, out var written);
-      var buffer = new ArrayBufferWriter<byte>(written + (_keyId.Length * 6) + 64);
+      var buffer = new ArrayBufferWriter<byte>(written + (_keyId.Length * 2) + 64);
 
-      using (var json = new Utf8JsonWriter(buffer))
+      using (var json = new Utf8JsonWriter(buffer, JsonOptions))
       {
          json.WriteStartObject();
          json.WriteString("KeyId"u8, _keyId);
