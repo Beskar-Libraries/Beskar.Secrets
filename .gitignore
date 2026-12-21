@@ -1,0 +1,50 @@
+# Build outputs
+[Bb]in/
+[Oo]bj/
+[Oo]ut/
+[Dd]ebug/
+[Rr]elease/
+artifacts/
+
+# IDE & user-specific files
+.vs/
+.idea/
+*.user
+*.suo
+*.rsuser
+*.userosscache
+*.sln.docstates
+*.DotSettings.user
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Test & benchmark outputs
+[Tt]est[Rr]esult*/
+TestResult.xml
+BenchmarkDotNet.Artifacts/
+coverage*.xml
+*.coverage
+*.coveragexml
+
+# Package & build logs
+*.nupkg
+*.snupkg
+*.log
+*.tmp
+*.pidb
+*.bak
+
+# Local vault / database scratch files
+*.bskv
+*.bskv.bak
+*.sealed
+*.init.lock
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

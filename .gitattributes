@@ -1,0 +1,16 @@
+###############################################################################
+# Normalize all text files to LF to match .editorconfig across platforms.
+###############################################################################
+* text=auto eol=lf
+
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.nupkg binary
+*.snupkg binary
+*.bskv binary
