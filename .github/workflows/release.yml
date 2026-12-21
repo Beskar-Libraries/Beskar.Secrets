@@ -1,0 +1,122 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      run_tests:
+        description: 'Run tests before packing and publishing'
+        type: boolean
+        default: true
+      dry_run:
+        description: 'Build, test, and pack without pushing to NuGet.org'
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Build, Pack & Publish
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+          dotnet-quality: 'ga'
+
+      - name: Restore dependencies
+        run: dotnet restore Beskar.Secrets.slnx
+
+      - name: Build solution
+        run: dotnet build Beskar.Secrets.slnx --configuration Release --no-restore -p:ContinuousIntegrationBuild=true
+
+      - name: Run tests
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_tests }}
+        shell: bash
+        run: |
+          if grep -qiE '<Project[^>]*Test[^>]*\.csproj' Beskar.Secrets.slnx; then
+            dotnet test --solution Beskar.Secrets.slnx --configuration Release --no-build
+          else
+            echo "No test projects found in Beskar.Secrets.slnx; skipping tests."
+          fi
+
+      - name: Pack NuGet packages
+        run: |
+          rm -rf ./nupkgs
+          dotnet pack Beskar.Secrets.slnx --configuration Release --no-build --output ./nupkgs -p:ContinuousIntegrationBuild=true -p:WarnOnPackingNonPackableProject=false
+
+      - name: Verify and summarize packages
+        shell: bash
+        run: |
+          shopt -s nullglob
+          pkgs=(./nupkgs/*.nupkg)
+          if [ "${#pkgs[@]}" -eq 0 ]; then
+            echo "::error::No .nupkg files were generated in ./nupkgs."
+            exit 1
+          fi
+
+          {
+            echo "### Generated NuGet Packages"
+            echo ""
+            echo "| Package | Size |"
+            echo "| --- | ---: |"
+            for file in ./nupkgs/*.nupkg ./nupkgs/*.snupkg; do
+              name="$(basename "$file")"
+              size="$(du -h "$file" | cut -f1)"
+              echo "| \`$name\` | $size |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          ls -lh ./nupkgs
+
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: nupkgs
+          path: |
+            ./nupkgs/*.nupkg
+            ./nupkgs/*.snupkg
+          retention-days: 14
+
+      - name: Validate NuGet username
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+        shell: bash
+        env:
+          NUGET_USER: ${{ vars.NUGET_USER || secrets.NUGET_USER }}
+        run: |
+          if [ -z "$NUGET_USER" ]; then
+            echo "::error::NUGET_USER is not configured. Set NUGET_USER as an Organization Variable (or Secret) in Beskar-Libraries."
+            exit 1
+          fi
+
+      - name: Login to NuGet.org (Trusted Publishing)
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+        id: login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ vars.NUGET_USER || secrets.NUGET_USER }}
+
+      - name: Push packages to NuGet.org
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+        shell: bash
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: |
+          dotnet nuget push "./nupkgs/*.nupkg" \
+            --api-key "$NUGET_API_KEY" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
