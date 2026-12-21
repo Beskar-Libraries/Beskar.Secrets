@@ -17,7 +17,7 @@ This document defines the mandatory coding style, security, performance, and arc
 
 ## Code Clarity & C# Language Features
 * **Precise & Self-Explaining**: Code must be expressive, readable, and clean. Type, method, and variable names should clearly state their intent.
-* **Sharp XML Comments**: Document public APIs with sharp, concise, focused XML comments. Avoid verbose boilerplate descriptions.
+* **Sharp XML Comments**: Document public APIs with sharp, concise, focused XML comments. For members (methods, constructors, properties, fields, enum members, indexers, events, finalizers), write single-line `<summary>` comments on one line (`/// <summary>Gets the item count.</summary>`). Keep multi-line `<summary>` blocks for top-level type declarations (and for member summaries that genuinely span multiple lines). Avoid verbose boilerplate descriptions.
 * **Implicit Typing (`var`)**: Prefer `var` for local variable declarations whenever the type is clear.
 * **Explicit `public` in Interfaces**: Always write an explicit `public` access modifier on every interface member (methods, properties, indexers, events, and `static abstract` members).
 * **Extension Blocks (`extension(...)`)**: Always declare extension methods and properties using C# 14 `extension(...)` blocks rather than legacy `this T` extension method parameters.
