@@ -23,6 +23,12 @@ public sealed class SecretLease : IDisposable
       _owner = owner;
    }
 
+   /// <summary>Ensures leaked secret material is zeroed if a caller fails to dispose this lease.</summary>
+   ~SecretLease()
+   {
+      Dispose(disposing: false);
+   }
+
    /// <summary>Gets the length of the leased secret in bytes.</summary>
    public int Length
    {
@@ -147,6 +153,12 @@ public sealed class SecretLease : IDisposable
    /// <summary>Zeroes the underlying secret bytes and returns the pooled buffer.</summary>
    public void Dispose()
    {
+      Dispose(disposing: true);
+      GC.SuppressFinalize(this);
+   }
+
+   private void Dispose(bool disposing)
+   {
       if (Interlocked.Exchange(ref _disposed, 1) != 0)
       {
          return;
@@ -157,7 +169,10 @@ public sealed class SecretLease : IDisposable
          CryptographicOperations.ZeroMemory(_owner.Span);
       }
 
-      _owner.Dispose();
+      if (disposing || !Environment.HasShutdownStarted)
+      {
+         _owner.Dispose();
+      }
    }
 
    private void ThrowIfDisposed()

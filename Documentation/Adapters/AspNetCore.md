@@ -34,7 +34,7 @@ builder.Services.AddHealthChecks()
 
 `BeskarSecretsHealthCheck` inspects the registered `ISecretVault` and returns structured metadata without exposing any secret values:
 
-- **`SyncedSecretVault`**: Reports `node_id`, `local_revision`, `store_revision`, `replication_lag`, `sealing_epoch`, `active_secrets`, and `key_versions`. Transitions `Healthy` -> `Degraded` -> `Unhealthy` based on `MaxHealthyReplicationLag` / `MaxDegradedReplicationLag`, and reports `Unhealthy` if not started or disposed.
+- **`SyncedSecretVault`**: Reports `node_id`, `local_revision`, `store_revision`, `replication_lag`, `sealing_epoch`, `active_secrets`, and `key_versions`. Transitions `Healthy` -> `Degraded` -> `Unhealthy` based on `MaxHealthyReplicationLag` / `MaxDegradedReplicationLag`, short-circuits safely as `Unhealthy` before `StartAsync()` without querying uninitialized tables, and catches store exceptions to return `Unhealthy` instead of throwing.
 - **`SealedFileVault`**: Reports `is_sealed` and `generation`; returns `Unhealthy` while sealed and `Healthy` once unsealed.
 - **Any other `ISecretVault`**: Probes `ListNamesAsync` and reports `active_secrets`.
 
@@ -50,6 +50,6 @@ builder.Configuration.AddBeskarSecrets(
    reloadOnChange: true);
 ```
 
-- Translates slash-delimited vault paths (`"app/database/connection"`) into `ConfigurationPath.KeyDelimiter` (`"database:connection"` when `stripPrefix: true`).
-- Subscribes to `ISecretVault.Subscribe(...)` when `reloadOnChange: true`, serializing reload updates under a dedicated lock and invoking `OnReload()` automatically whenever matching secrets rotate locally or via cluster sync.
+- Translates slash-delimited vault paths (`"app/database/connection"`) into `ConfigurationPath.KeyDelimiter` (`"database:connection"` when `stripPrefix: true`), enforcing segment-boundary `Prefix` matching so `"payments"` never matches `"payments-legacy/old"`.
+- Subscribes to `ISecretVault.Subscribe(...)` when `reloadOnChange: true`, populating automatically once `SyncedSecretVault.StartAsync()` completes (including from compacted snapshots), applying O(1) incremental single-key updates under a lock on each change event, invoking `OnReload()`, and clearing `Data` on `Dispose()`.
 - Remember: standard `IConfiguration` stores values as managed `string` instances; for high-sensitivity credentials where deterministic memory zeroing is required, prefer `[SecretSection]` (`SecretLease`) directly.

@@ -5,7 +5,7 @@
 ## Security Model
 
 - **Zero secrets on the wire**: Only compact binary `BSKN` v1 frames (`Revision`, `EntityKind`, `MutationKind`, `TargetName`, `OriginNodeId`) travel over MQTT; actual encrypted secret/key rows stay exclusively inside the backing database.
-- **Optional topic-bound HMAC-SHA256**: Configure `MqttSecretInvalidationBusOptions.HmacKey` (stored inside an OS-pinned `PinnedSecretBuffer`) to sign outgoing notifications in an MQTT v5.0 User Property (`x-beskar-signature` by default) and verify incoming frames in constant time (`CryptographicOperations.FixedTimeEquals`). Duplicate signature headers, missing headers, or invalid MACs are rejected before waking the database and increment `TotalRejected` plus `SecretMetrics.RecordAuthFailure("mqtt_invalidation_hmac")`.
+- **Optional topic-bound HMAC-SHA256**: Configure `MqttSecretInvalidationBusOptions.HmacKey` (minimum 16 bytes, stored inside an OS-pinned `PinnedSecretBuffer`) to sign outgoing notifications in an MQTT v5.0 User Property (`x-beskar-signature` by default) and verify incoming frames in constant time (`CryptographicOperations.FixedTimeEquals`), failing closed during concurrent disposal. Topics reject MQTT wildcards (`+`, `#`) and NUL bytes (`\0`). Duplicate signature headers, missing headers, or invalid MACs are rejected before waking the database and increment `TotalRejected` plus `SecretMetrics.RecordAuthFailure("mqtt_invalidation_hmac")`.
 - **Reconnect catch-up**: Whenever the underlying `IMqttClient` reconnects, `MqttSecretInvalidationBus` re-subscribes to the topic and invokes `SyncedSecretVault`'s reconnect callback to pull every missed revision since `LastAppliedRevision` (zero missed revocations or destructions).
 
 ## Configuration

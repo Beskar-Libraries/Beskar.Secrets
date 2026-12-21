@@ -166,6 +166,8 @@ public sealed class ChunkedStreamProtector
    /// <summary>
    /// Authenticates and decrypts a <c>BSKS</c> stream from <paramref name="ciphertext"/> into <paramref name="destination"/>.
    /// Fails closed on any modified chunk, reordered chunk, missing final chunk, or trailing garbage bytes.
+   /// Because chunks are streamed directly to <paramref name="destination"/>, callers must discard or truncate
+   /// <paramref name="destination"/> if this method returns a failed result.
    /// </summary>
    public async ValueTask<VoidResult<SecretError>> DecryptAsync(
       Stream ciphertext,

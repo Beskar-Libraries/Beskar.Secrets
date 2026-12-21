@@ -186,4 +186,37 @@ public sealed class VaultSecretKeyRingAndDiTests
       await Assert.That(rotateInvalid.Failed).IsTrue();
       await Assert.That(rotateInvalid.Error.Code).IsEqualTo(SecretErrorCode.UnsupportedAlgorithm);
    }
+
+   [Test]
+   public async Task VaultSecretKeyRingAsyncLifecycleMethodsCreateRotateAndRevokeCleanly()
+   {
+      using var vault = new InMemorySecretVault();
+      using var ring = vault.AsKeyRing(CipherAlgorithm.Aes256Gcm);
+
+      var created = await ring.CreateKeyAsync("async/key");
+      await Assert.That(created.IsSuccess).IsTrue();
+      await Assert.That(created.Success.Version).IsEqualTo(1u);
+
+      var rotated = await ring.RotateKeyAsync("async/key");
+      await Assert.That(rotated.IsSuccess).IsTrue();
+      await Assert.That(rotated.Success.Version).IsEqualTo(2u);
+
+      var activeGuarded = await ring.RevokeKeyAsync("async/key", 2);
+      await Assert.That(activeGuarded.Failed).IsTrue();
+      await Assert.That(activeGuarded.Error.Code).IsEqualTo(SecretErrorCode.OperationGuarded);
+
+      var missingZero = await ring.RevokeKeyAsync("async/key", 0);
+      await Assert.That(missingZero.Failed).IsTrue();
+      await Assert.That(missingZero.Error.Code).IsEqualTo(SecretErrorCode.KeyNotFound);
+
+      var missingKey = await ring.RevokeKeyAsync("missing/key", 1);
+      await Assert.That(missingKey.Failed).IsTrue();
+      await Assert.That(missingKey.Error.Code).IsEqualTo(SecretErrorCode.KeyNotFound);
+
+      var revokedOld = await ring.RevokeKeyAsync("async/key", 1);
+      await Assert.That(revokedOld.IsSuccess).IsTrue();
+
+      var revokedActive = await ring.RevokeKeyAsync("async/key", 2, allowRevokeActive: true);
+      await Assert.That(revokedActive.IsSuccess).IsTrue();
+   }
 }

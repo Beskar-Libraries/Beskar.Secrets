@@ -4,8 +4,8 @@
 
 ## Architecture
 
-1. **Ciphertext-only database**: `SecretSyncPayloadCodec` (`BSKD` v1) AEAD-encrypts every log row and snapshot under the active sealing epoch in `EpochSealingKeyRing`. Each row binds `entity_kind`, `target_name`, `version`, and `epoch` into AEAD AAD so rows cannot be swapped across secrets, keys, or versions inside the database.
-2. **Any-node atomic writes**: Any node writes directly to SQLite WAL or PostgreSQL inside a serialized transaction with compare-and-swap head versioning (`beskar_secret_heads`) and monotonic log revisions (`beskar_secret_log`).
+1. **Ciphertext-only database**: `SecretSyncPayloadCodec` (`BSKD` v1) derives a unique per-frame 256-bit AEAD key via HKDF-SHA256 using a 16-byte random salt mixed with the active sealing epoch in `EpochSealingKeyRing`, eliminating direct 96-bit GCM random nonce birthday limits. Each row binds `entity_kind`, `target_name`, `version`, and `epoch` into AEAD AAD so rows cannot be swapped across secrets, keys, or versions inside the database.
+2. **Any-node atomic writes**: Any node writes directly to SQLite WAL (`PRAGMA synchronous = FULL` on every write connection, mapping `SQLITE_BUSY`/`SQLITE_LOCKED` to `VersionConflict`) or PostgreSQL inside a serialized transaction with compare-and-swap head versioning (`beskar_secret_heads`) across puts, deletes, undeletes, whole-secret destroys, and key lifecycle mutations.
 3. **PostgreSQL global log serialization**: `RelationalSecretBackingStore` acquires `pg_advisory_xact_lock` on `AppendMutationAsync` and `SaveSnapshotAndCompactAsync` so log revision assignment strictly matches transaction commit visibility under concurrent MVCC writers.
 4. **Memory-speed local reads**: Reads (`GetAsync`, `KeyRing.ExportPrimaryKey`, `EnvelopeProtector`) hit local L1 RAM at ~113 ns (38 ns / 0 B for key exports) with zero database roundtrips.
 5. **Single-flight delta sync**: Incoming invalidation notifications, reconnect callbacks, fallback timer ticks, or explicit `SyncAsync()` calls coalesce into a single sequential delta catch-up loop (`revision > LastAppliedRevision`).
@@ -60,7 +60,7 @@ Call `await vault.CompactAsync()` periodically (or after destroying secrets / ro
    await vault.CompactAsync();
    var retire = await vault.RetireSealingEpochSafeAsync(1);
    ```
-   `RetireSealingEpochSafeAsync(1)` verifies via `GetReferencedEpochsAsync()` that zero log rows or snapshots in the database still reference epoch 1 before retiring and zeroing the key; otherwise it returns `SecretErrorCode.OperationGuarded`.
+   `RetireSealingEpochSafeAsync(1)` verifies via `GetReferencedEpochsAsync()` that zero log rows or snapshots in the database still reference epoch 1 before retiring and zeroing the key; otherwise it returns `SecretErrorCode.OperationGuarded`. Always confirm every cluster node has promoted to epoch 2 before compacting and retiring epoch 1 so no lagging peer commits an in-flight row under the retired epoch.
 
 ## Health Diagnostics
 

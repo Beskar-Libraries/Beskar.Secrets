@@ -167,7 +167,7 @@ public sealed class SealedFileVault : ISecretVault
          }
 
          _sealMode = SealModePassphrase;
-         _generation = 0;
+         _generation = ResolveInitialGenerationBase();
          _kdfIterations = _options.PassphraseIterations;
          _kdfSalt = salt;
          _unsealKek = unsealKek;
@@ -215,7 +215,7 @@ public sealed class SealedFileVault : ISecretVault
          ClearSensitiveStateLocked();
 
          _sealMode = SealModeMasterKey;
-         _generation = 0;
+         _generation = ResolveInitialGenerationBase();
          _kdfIterations = 0;
          _kdfSalt = new byte[SaltSizeBytes];
          _unsealKek = PinnedSecretBuffer.CopyFrom(masterKey, attemptOsLock: true);
@@ -278,7 +278,7 @@ public sealed class SealedFileVault : ISecretVault
             ClearSensitiveStateLocked();
 
             _sealMode = SealModeShamir;
-            _generation = 0;
+            _generation = ResolveInitialGenerationBase();
             _kdfIterations = 0;
             _kdfSalt = new byte[SaltSizeBytes];
             _unsealKek = PinnedSecretBuffer.CopyFrom(rootKey, attemptOsLock: true);
@@ -719,6 +719,7 @@ public sealed class SealedFileVault : ISecretVault
 
          if (!_isUnsealed)
          {
+            EmitAudit(SecretAuditAction.AccessDenied, name, 0, succeeded: false, SecretErrorCode.VaultSealed);
             return ValueTask.FromResult<VoidResult<SecretError>>(new(SecretError.VaultSealed()));
          }
 
@@ -762,6 +763,7 @@ public sealed class SealedFileVault : ISecretVault
 
          if (!_isUnsealed)
          {
+            EmitAudit(SecretAuditAction.AccessDenied, name, 0, succeeded: false, SecretErrorCode.VaultSealed);
             return ValueTask.FromResult<VoidResult<SecretError>>(new(SecretError.VaultSealed()));
          }
 
@@ -806,6 +808,7 @@ public sealed class SealedFileVault : ISecretVault
 
          if (!_isUnsealed)
          {
+            EmitAudit(SecretAuditAction.AccessDenied, name, version ?? 0, succeeded: false, SecretErrorCode.VaultSealed);
             return ValueTask.FromResult<VoidResult<SecretError>>(new(SecretError.VaultSealed()));
          }
 
@@ -847,6 +850,7 @@ public sealed class SealedFileVault : ISecretVault
 
          if (!_isUnsealed)
          {
+            EmitAudit(SecretAuditAction.AccessDenied, name, 0, succeeded: false, SecretErrorCode.VaultSealed);
             return ValueTask.FromResult<Result<SecretMetadata, SecretError>>(new(SecretError.VaultSealed()));
          }
 
@@ -867,6 +871,7 @@ public sealed class SealedFileVault : ISecretVault
 
          if (!_isUnsealed)
          {
+            EmitAudit(SecretAuditAction.AccessDenied, name, 0, succeeded: false, SecretErrorCode.VaultSealed);
             return ValueTask.FromResult<Result<IReadOnlyList<SecretMetadata>, SecretError>>(new(SecretError.VaultSealed()));
          }
 
@@ -887,6 +892,7 @@ public sealed class SealedFileVault : ISecretVault
 
          if (!_isUnsealed)
          {
+            EmitAudit(SecretAuditAction.AccessDenied, prefix ?? "*", 0, succeeded: false, SecretErrorCode.VaultSealed);
             return ValueTask.FromResult<Result<IReadOnlyList<string>, SecretError>>(new(SecretError.VaultSealed()));
          }
 
@@ -928,6 +934,7 @@ public sealed class SealedFileVault : ISecretVault
 
          if (!_isUnsealed)
          {
+            EmitAudit(SecretAuditAction.AccessDenied, keyName, 0, succeeded: false, SecretErrorCode.VaultSealed);
             return new(SecretError.VaultSealed());
          }
 
@@ -962,6 +969,7 @@ public sealed class SealedFileVault : ISecretVault
 
          if (!_isUnsealed)
          {
+            EmitAudit(SecretAuditAction.AccessDenied, keyName, 0, succeeded: false, SecretErrorCode.VaultSealed);
             return new(SecretError.VaultSealed());
          }
 
@@ -993,6 +1001,7 @@ public sealed class SealedFileVault : ISecretVault
 
          if (!_isUnsealed)
          {
+            EmitAudit(SecretAuditAction.AccessDenied, keyName, version, succeeded: false, SecretErrorCode.VaultSealed);
             return new(SecretError.VaultSealed());
          }
 
@@ -1027,6 +1036,7 @@ public sealed class SealedFileVault : ISecretVault
 
          if (!_isUnsealed)
          {
+            EmitAudit(SecretAuditAction.AccessDenied, keyName, 0, succeeded: false, SecretErrorCode.VaultSealed);
             return new(SecretError.VaultSealed());
          }
 
@@ -1046,6 +1056,7 @@ public sealed class SealedFileVault : ISecretVault
 
          if (!_isUnsealed)
          {
+            EmitAudit(SecretAuditAction.AccessDenied, keyName.ToString(), version, succeeded: false, SecretErrorCode.VaultSealed);
             return new(SecretError.VaultSealed());
          }
 
@@ -1061,6 +1072,7 @@ public sealed class SealedFileVault : ISecretVault
 
          if (!_isUnsealed)
          {
+            EmitAudit(SecretAuditAction.AccessDenied, keyName, 0, succeeded: false, SecretErrorCode.VaultSealed);
             return new(SecretError.VaultSealed());
          }
 
@@ -1384,6 +1396,8 @@ public sealed class SealedFileVault : ISecretVault
                fs.Flush(flushToDisk: true);
             }
 
+            FileHardening.ApplyOwnerOnlyPermissions(tempPath);
+
             if (_options.MaintainBackupFile && File.Exists(_options.FilePath))
             {
                File.Replace(tempPath, _options.FilePath, BackupFilePath, ignoreMetadataErrors: true);
@@ -1393,6 +1407,7 @@ public sealed class SealedFileVault : ISecretVault
                File.Move(tempPath, _options.FilePath, overwrite: true);
             }
 
+            FileHardening.TryFlushParentDirectory(_options.FilePath);
             _generation = nextGeneration;
          }
          catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -1508,6 +1523,9 @@ public sealed class SealedFileVault : ISecretVault
          _kdfSalt = null;
       }
    }
+
+   private ulong ResolveInitialGenerationBase()
+      => _options.MinimumExpectedGeneration > 1 ? _options.MinimumExpectedGeneration - 1 : 0;
 
    private uint GetAuditGeneration()
       => (uint)Math.Min(_generation, uint.MaxValue);

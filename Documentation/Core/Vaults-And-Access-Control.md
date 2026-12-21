@@ -25,7 +25,7 @@ Crash-safe, single-file encrypted vault designed for single-exe and edge deploym
   - **Anti-overwrite guard**: `Initialize*` refuses to overwrite an existing vault file unless `overwriteExisting: true`.
   - **Monotonic generation anti-rollback**: Every atomic commit increments `Generation` and binds it into header AAD; attempting to load a stale older file returns `SecretErrorCode.RollbackDetected`.
   - **Brute-force lockout**: Configurable `MaxFailedUnsealAttempts` and `UnsealLockoutDuration` return `SecretErrorCode.VaultLockedOut` after repeated invalid credentials.
-  - **Crash safety**: Writes to a `.tmp` file with `WriteThrough` + `Flush(flushToDisk: true)`, preserves the previous generation in `.bak`, enforces POSIX `0600` permissions on Linux/macOS, and rolls back in-memory state if persistence fails (`SecretErrorCode.StorageFailure`).
+  - **Crash safety**: Writes to a `.tmp` file with `WriteThrough` + `Flush(flushToDisk: true)`, preserves the previous generation in `.bak`, enforces owner-only permissions (POSIX `0600` on Linux/macOS and protected owner-only DACL on Windows) plus parent-directory `fsync` on POSIX, and rolls back in-memory state if persistence fails (`SecretErrorCode.StorageFailure`).
   - **Fail-closed `Seal()`**: Zeroes and frees all in-memory secrets, keys, `VMK`, and unseal KEK immediately.
 
 ```csharp
@@ -38,7 +38,7 @@ var shares = vault.InitializeWithShamir(totalShares: 5, threshold: 3).Success!;
 
 Wrap any `ISecretVault` in a `ScopedSecretVault` via `vault.CreateScoped(...)` to restrict services or tenants to explicit path globs:
 
-- Supports exact matches (`"payments/stripe"`), single-segment wildcards (`"payments/*"`), and recursive subtree wildcards (`"payments/**"`, `"**"`).
+- Supports exact matches (`"payments/stripe"`), single-segment wildcards anywhere in a path (`"payments/*"`, `"tenants/*/admin"`), and recursive subtree wildcards (`"payments/**"`, `"**"`), while rejecting non-canonical empty segments (`"//"`) and partial-segment wildcards.
 - Explicit `Deny` rules always take precedence over `Allow` rules (fail-closed default deny).
 - Zero-allocation span path matching (`~12 ns` overhead, `0 B` extra allocation).
 - Filters `ListNamesAsync` results and `Subscribe` change events automatically so principals never see unauthorized secret names.
@@ -60,4 +60,4 @@ Call `vault.AsKeyRing(algorithm, purpose, domainSalt)` to use versioned vault se
 
 - Derives 256-bit purpose-bound subkeys via HKDF-SHA256 from each secret version's bytes.
 - Stores keys with `SecretPutOptions.ForEncryptionKey()` so version pruning is blocked automatically.
-- Supports seamless secret rotation and O(1) envelope DEK rewrap (`protector.NeedsRewrap` -> `protector.RewrapToArray`).
+- Supports seamless secret rotation and O(1) envelope DEK rewrap (`protector.NeedsRewrap` -> `protector.RewrapToArray`), plus non-blocking `CreateKeyAsync`, `RotateKeyAsync`, and `RevokeKeyAsync` helpers for async backing vaults such as `SyncedSecretVault`.

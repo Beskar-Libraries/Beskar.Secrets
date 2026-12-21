@@ -150,7 +150,7 @@ For every `[SecretSection]` partial class it generates:
 - `LoadAsync(ISecretVault, CancellationToken)` and `ReloadAsync(...)` - zero-reflection loader that cleans up partial leases on any error and tolerates `NotFound` only for `Required = false` properties.
 - Redacted `ToString()` - prevents accidental secret leakage in logs and debuggers.
 - Deterministic `Dispose()` - idempotently zeroes and disposes every bound `SecretLease`.
-- Compile-time diagnostics **`BSKSEC001`-`BSKSEC007`** catching non-partial classes or enclosing types, non-`SecretLease` property types, missing setters or static/indexer properties, empty secret names, duplicate secret path bindings, and unsupported section declarations.
+- Compile-time diagnostics **`BSKSEC001`-`BSKSEC009`** catching non-partial classes or enclosing types, non-`SecretLease` property types, missing setters or static/indexer properties, empty secret names, duplicate secret path bindings, unsupported section declarations, non-nullable optional (`Required = false`) properties, and `file`-scoped types.
 
 ---
 

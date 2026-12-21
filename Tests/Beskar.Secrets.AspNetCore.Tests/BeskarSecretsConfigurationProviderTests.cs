@@ -1,6 +1,10 @@
 using System.Security.Cryptography;
+using Beskar.Memory.Results;
 using Beskar.Secrets.AspNetCore.Configuration;
 using Beskar.Secrets.AspNetCore.Extensions;
+using Beskar.Secrets.Contracts.Interfaces;
+using Beskar.Secrets.Contracts.Models;
+using Beskar.Secrets.Contracts.Primitives;
 using Beskar.Secrets.Keys;
 using Beskar.Secrets.Synced.Stores;
 using Beskar.Secrets.Synced.Vault;
@@ -144,6 +148,99 @@ public sealed class BeskarSecretsConfigurationProviderTests
 
       (config as IDisposable)?.Dispose();
       await Assert.That(config["stripe"]).IsNull();
+   }
+
+   [Test]
+   public async Task ConfigurationProviderUpdatesSingleChangedKeyIncrementallyWithoutFullVaultScan()
+   {
+      using var innerVault = new InMemorySecretVault();
+
+      for (var i = 0; i < 20; i++)
+      {
+         await innerVault.SetUtf8Async($"svc/k{i}", $"v-{i}");
+      }
+
+      var countingVault = new CountingVaultProxy(innerVault);
+      var config = new ConfigurationBuilder()
+         .AddBeskarSecrets(countingVault, prefix: "svc/", stripPrefix: true, reloadOnChange: true)
+         .Build();
+
+      try
+      {
+         await Assert.That(countingVault.ListNamesCalls).IsEqualTo(1);
+         await Assert.That(countingVault.GetCalls).IsEqualTo(20);
+         await Assert.That(config["k5"]).IsEqualTo("v-5");
+
+         await innerVault.SetUtf8Async("svc/k5", "v-5-rotated");
+         await Assert.That(config["k5"]).IsEqualTo("v-5-rotated");
+         await Assert.That(countingVault.ListNamesCalls).IsEqualTo(1);
+         await Assert.That(countingVault.GetCalls).IsEqualTo(21);
+
+         await innerVault.DeleteAsync("svc/k5");
+         await Assert.That(config["k5"]).IsNull();
+         await Assert.That(countingVault.ListNamesCalls).IsEqualTo(1);
+         await Assert.That(countingVault.GetCalls).IsEqualTo(21);
+      }
+      finally
+      {
+         (config as IDisposable)?.Dispose();
+      }
+   }
+
+   private sealed class CountingVaultProxy : ISecretVault
+   {
+      private readonly ISecretVault _inner;
+      private int _listNamesCalls;
+      private int _getCalls;
+
+      public CountingVaultProxy(ISecretVault inner)
+      {
+         _inner = inner;
+      }
+
+      public int ListNamesCalls => Volatile.Read(ref _listNamesCalls);
+
+      public int GetCalls => Volatile.Read(ref _getCalls);
+
+      public ValueTask<Result<SecretEntry, SecretError>> GetAsync(string name, uint? version = null, CancellationToken ct = default)
+      {
+         Interlocked.Increment(ref _getCalls);
+         return _inner.GetAsync(name, version, ct);
+      }
+
+      public ValueTask<Result<SecretEntry, SecretError>> GetHistoricalForDecryptionAsync(string name, uint version, CancellationToken ct = default)
+         => _inner.GetHistoricalForDecryptionAsync(name, version, ct);
+
+      public ValueTask<Result<SecretMetadata, SecretError>> SetAsync(string name, ReadOnlyMemory<byte> value, SecretPutOptions options = default, CancellationToken ct = default)
+         => _inner.SetAsync(name, value, options, ct);
+
+      public ValueTask<VoidResult<SecretError>> DeleteAsync(string name, CancellationToken ct = default)
+         => _inner.DeleteAsync(name, ct);
+
+      public ValueTask<VoidResult<SecretError>> UndeleteAsync(string name, CancellationToken ct = default)
+         => _inner.UndeleteAsync(name, ct);
+
+      public ValueTask<VoidResult<SecretError>> DestroyAsync(string name, uint? version = null, CancellationToken ct = default)
+         => _inner.DestroyAsync(name, version, ct);
+
+      public ValueTask<Result<SecretMetadata, SecretError>> GetMetadataAsync(string name, CancellationToken ct = default)
+         => _inner.GetMetadataAsync(name, ct);
+
+      public ValueTask<Result<IReadOnlyList<SecretMetadata>, SecretError>> GetVersionsAsync(string name, CancellationToken ct = default)
+         => _inner.GetVersionsAsync(name, ct);
+
+      public ValueTask<Result<IReadOnlyList<string>, SecretError>> ListNamesAsync(string? prefix = null, CancellationToken ct = default)
+      {
+         Interlocked.Increment(ref _listNamesCalls);
+         return _inner.ListNamesAsync(prefix, ct);
+      }
+
+      public IDisposable Subscribe(ISecretChangeObserver observer)
+         => _inner.Subscribe(observer);
+
+      public void Dispose()
+      {
+      }
    }
 
    private static string ComputeExpectedKey(string secretName, string? prefix, bool stripPrefix)

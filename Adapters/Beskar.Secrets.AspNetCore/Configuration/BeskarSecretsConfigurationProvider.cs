@@ -1,3 +1,4 @@
+using Beskar.Secrets.Contracts.Enums;
 using Beskar.Secrets.Contracts.Interfaces;
 using Beskar.Secrets.Contracts.Models;
 using Microsoft.Extensions.Configuration;
@@ -86,9 +87,50 @@ public sealed class BeskarSecretsConfigurationProvider : ConfigurationProvider, 
          return;
       }
 
-      Load();
+      var configKey = MapToConfigurationKey(changeEvent.SecretName);
 
-      if (Volatile.Read(ref _disposed) == 0)
+      if (string.IsNullOrEmpty(configKey))
+      {
+         return;
+      }
+
+      var updated = false;
+
+      lock (_loadGate)
+      {
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+            return;
+         }
+
+         var nextData = new Dictionary<string, string?>(Data, StringComparer.OrdinalIgnoreCase);
+
+         if (changeEvent.Kind is SecretChangeKind.SoftDeleted or SecretChangeKind.Destroyed)
+         {
+            nextData.Remove(configKey);
+            Data = nextData;
+            updated = true;
+         }
+         else
+         {
+            var readResult = _source.Vault.GetAsync(changeEvent.SecretName).GetAwaiter().GetResult();
+
+            if (readResult.IsSuccess)
+            {
+               using var entry = readResult.Success!;
+               nextData[configKey] = entry.Lease.ExposeUtf8String();
+            }
+            else
+            {
+               nextData.Remove(configKey);
+            }
+
+            Data = nextData;
+            updated = true;
+         }
+      }
+
+      if (updated && Volatile.Read(ref _disposed) == 0)
       {
          OnReload();
       }

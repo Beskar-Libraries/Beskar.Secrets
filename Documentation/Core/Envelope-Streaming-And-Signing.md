@@ -41,9 +41,9 @@ protector.Decrypt(envelope, output, aad);
 
 Authenticated streaming encryption for arbitrarily large files, backups, or blobs:
 
-- Wraps a per-stream random 256-bit `DEK` using an HKDF-SHA256 derived KEK salted with the stream's random base nonce (`BSKS` domain separation).
+- Wraps a per-stream random 256-bit `DEK` using an HKDF-SHA256 derived KEK salted with the stream's random base nonce (`BSKS` domain separation) and authenticates `chunkSize` and algorithm inside the KEK header AAD before allocating chunk buffers.
 - Derives unique per-chunk nonces (`baseNonce XOR chunkIndex`) and binds stream header, chunk index, final-chunk marker, and caller `associatedData` into each chunk's AEAD AAD.
-- Detects tampering, chunk reordering, chunk duplication, and stream truncation immediately on decrypt.
+- Detects tampering, chunk reordering, chunk duplication, stream truncation, and trailing bytes immediately on decrypt. Because chunks are streamed directly to `destination`, callers must discard or truncate `destination` whenever `DecryptAsync` returns a failed result.
 
 ## `MacProtector` (`BSKM` v1)
 
@@ -62,5 +62,5 @@ Versioned ECDSA asymmetric signing key ring (`SigningAlgorithm.EcdsaP256Sha256` 
 
 ## `ShamirSecretSharing` & `KeyDerivation`
 
-- **`ShamirSecretSharing`**: Information-theoretic M-of-N threshold splitting over `GF(256)` (`totalShares` 2..255, `threshold` 2..`totalShares`) with `BSKSH` share headers, duplicate-share rejection using a stack-allocated 256-bit bitmap, and `Combine` returning a zeroing `SecretLease`.
+- **`ShamirSecretSharing`**: Information-theoretic M-of-N threshold splitting over `GF(256)` (`totalShares` 2..255, `threshold` 2..`totalShares`) with `BSKSH` share headers, a secret-shared 256-bit blinding salt + `HMACSHA256` commitment (zero offline guessability from `< threshold` shares), duplicate/corrupt extra-share validation, and `Combine` returning a zeroing `SecretLease`.
 - **`KeyDerivation`**: HKDF-SHA256 subkey derivation (`DeriveSubkey`), PBKDF2-SHA512 passphrase stretching (`DeriveKeyFromPassphrase`), constant-time HMAC helpers, and prefixed API token generation (`GeneratePrefixedApiKey("bsk_live_")`).

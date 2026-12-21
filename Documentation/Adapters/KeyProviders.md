@@ -7,7 +7,7 @@
 HashiCorp-Vault-style auto-unseal provider that stores an opaque wrapped 256-bit root key blob on disk and unwraps it through any `IKeyWrappingProvider` at startup:
 
 - **Cluster worker mode (default, fail-closed)**: Use `AutoUnsealRootKeyProvider.OpenExisting(blobPath, wrapper)` (or default `createIfMissing: false`). If the wrapped blob is missing, `LoadRootKeyAsync` fails closed with `SecretErrorCode.NotFound` so cluster nodes never mint divergent local root keys.
-- **Single-node / initial bootstrap mode**: Use `AutoUnsealRootKeyProvider.OpenOrCreateSingleNode(blobPath, wrapper)`. On first boot, it acquires an exclusive `.init.lock` file, generates a 256-bit key, wraps it, and commits via `FileMode.CreateNew` + `File.Move(..., overwrite: false)` so concurrent startups never overwrite each other's freshly created root key.
+- **Single-node / initial bootstrap mode**: Use `AutoUnsealRootKeyProvider.OpenOrCreateSingleNode(blobPath, wrapper)`. On first boot, it acquires an exclusive `.init.lock` file, generates a 256-bit key, wraps it, applies owner-only permissions (POSIX `0600` / Windows owner-only DACL), and commits via `FileMode.CreateNew` + `File.Move(..., overwrite: false)` + POSIX parent-directory `fsync` so concurrent startups never overwrite each other's freshly created root key. Wrapped blob reads are bounded to `64 KiB` and I/O errors map cleanly to `SecretErrorCode.StorageFailure`.
 
 ```csharp
 using Beskar.Secrets.KeyProviders.Enums;
@@ -28,7 +28,7 @@ using var sealingKeys = new EpochSealingKeyRing(rootKeyLease.AsSpan(), initialEp
   - `VaultTransitKmsProtocol` - HashiCorp Vault Transit (`/v1/{mount}/encrypt|decrypt/{keyName}`)
   - `AzureKeyVaultKmsProtocol` - Azure Key Vault (`/keys/{name}/{version}/wrapkey|unwrapkey`)
   - `AwsKmsRestProtocol` - AWS KMS JSON-RPC (`TrentService.Encrypt` / `TrentService.Decrypt`)
-  - All built-in KMS protocols parse responses directly from `ReadOnlySpan<byte>` via `Utf8JsonReader` + `Base64` / `Base64Url` into zeroed `SpanOwner<byte>` buffers and zero outgoing wrap-request payloads on disposal.
+  - All built-in KMS protocols enforce HTTPS by default (pass `allowInsecureHttp: true` explicitly only for local development), validate and escape Vault `transitMount` segments, encode JSON into expandable zeroing pooled buffers with `JavaScriptEncoder.UnsafeRelaxedJsonEscaping`, stream bounded responses (`<= 64 KiB`) with `HttpCompletionOption.ResponseHeadersRead`, map transport/timeout failures to `SecretErrorCode.StorageFailure`, and zero sensitive request and response buffers on disposal.
 
 ## Fallback Chains & Core Root Providers
 

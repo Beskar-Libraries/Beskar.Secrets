@@ -28,6 +28,9 @@ When deploying **Beskar.Secrets** in production:
 * Protect root unseal credentials using a hardware KMS/HSM, Windows DPAPI, or an M-of-N Shamir quorum, and maintain offline-tested disaster recovery backups.
 * Use `AutoUnsealRootKeyProvider.OpenExisting(...)` on cluster worker nodes so nodes never generate divergent local root keys.
 * Always verify zero stored envelopes reference an old key version before revoking or destroying it.
+* During `SyncedSecretVault` sealing-epoch rotation, finish promoting all cluster nodes to the new epoch before running `CompactAsync()` and `RetireSealingEpochSafeAsync(oldEpoch)` so no peer commits an in-flight row under the retired epoch.
+* Keep `allowInsecureHttp: false` (the default) on HTTP KMS protocols in production, and require a minimum 16-byte (ideally 32-byte) `HmacKey` on `MqttSecretInvalidationBus`.
+* When calling `ChunkedStreamProtector.DecryptAsync`, always discard or truncate `destination` if decryption fails (chunks are streamed incrementally and partial plaintext may precede a tampered later chunk or trailing bytes).
 * Run the Roslyn source generator within a controlled build environment and keep packages up to date.
 
 ---

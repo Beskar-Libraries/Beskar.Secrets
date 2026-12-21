@@ -3,6 +3,7 @@ using Beskar.Secrets.Contracts.Enums;
 using Beskar.Secrets.Contracts.Interfaces;
 using Beskar.Secrets.Contracts.Primitives;
 using Beskar.Secrets.Crypto;
+using Beskar.Secrets.Vault;
 
 namespace Beskar.Secrets.KeyProviders.Providers;
 
@@ -281,9 +282,12 @@ public sealed class AutoUnsealRootKeyProvider : IRootKeyProvider
             fs.Flush(flushToDisk: true);
          }
 
+         FileHardening.ApplyOwnerOnlyPermissions(tempPath);
+
          try
          {
             File.Move(tempPath, targetPath, overwrite: false);
+            FileHardening.TryFlushParentDirectory(targetPath);
             return true;
          }
          catch (IOException) when (File.Exists(targetPath))

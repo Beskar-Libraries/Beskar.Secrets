@@ -6,10 +6,10 @@
 
 `ISecretAuditSink.Record(in SecretAuditEvent)` is invoked synchronously inside vault and key-ring operations. `BeskarSecretsAuditSink` ensures auditing never blocks cryptographic hot paths or risks lock inversion:
 
-1. Evaluates `ActorResolver` and `ScopeIdResolver` synchronously on the calling thread so ambient `AsyncLocal` or HTTP request principal context is captured accurately.
-2. Enqueues a secret-free `AuditWorkItem` into a bounded FIFO `Channel` (default `MaxQueuedEvents = 8192`) without blocking or throwing.
+1. Snapshots `SecretAuditOptions` immutably on construction and evaluates `ActorResolver` and `ScopeIdResolver` synchronously on the calling thread so ambient `AsyncLocal` or HTTP request principal context is captured accurately.
+2. Routes security, failure, and destructive events (`AccessDenied`, `UnsealFailed`, `OperationGuarded`, `SecretDestroyed`, `KeyRevoked`, master/cluster key rotations, and failed operations) into a dedicated priority channel drained ahead of routine read/write/crypto traffic (`MaxQueuedEvents = 8192`) so routine bursts never drop critical security audit entries; optional `OnEventDropped` is notified if a channel is saturated.
 3. Drains events asynchronously into `IAuditRecorder.RecordRawAsync(...)` on a single background reader.
-4. Supports deterministic completion via `await sink.FlushAsync()` and lossless drain on `await sink.DisposeAsync()`.
+4. Supports deterministic completion via `await sink.FlushAsync()`, lossless drain on `await sink.DisposeAsync()`, and bounded waiting (5 seconds) on synchronous `Dispose()`.
 
 ## Registration
 

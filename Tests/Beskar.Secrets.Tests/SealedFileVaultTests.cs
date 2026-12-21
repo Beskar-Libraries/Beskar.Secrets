@@ -447,4 +447,62 @@ public sealed class SealedFileVaultTests
          }
       }
    }
+
+   [Test]
+   public async Task SealedFileVaultAuditsAllSealedRejectionsAndPreservesMinimumGenerationOnOverwrite()
+   {
+      var dir = Path.Combine(Path.GetTempPath(), $"bsk-sealed-audit-{Guid.NewGuid():N}");
+      Directory.CreateDirectory(dir);
+      var path = Path.Combine(dir, "audit.bskv");
+
+      try
+      {
+         var audit = new RecordingAuditSink();
+         using var vault = new SealedFileVault(new SealedFileVaultOptions
+         {
+            FilePath = path,
+            PassphraseIterations = 1_000,
+            MinimumExpectedGeneration = 10,
+            AuditSink = audit
+         });
+
+         var keyDest = new byte[32];
+
+         await Assert.That((await vault.DeleteAsync("s/a")).Error.Code).IsEqualTo(SecretErrorCode.VaultSealed);
+         await Assert.That((await vault.UndeleteAsync("s/a")).Error.Code).IsEqualTo(SecretErrorCode.VaultSealed);
+         await Assert.That((await vault.DestroyAsync("s/a")).Error.Code).IsEqualTo(SecretErrorCode.VaultSealed);
+         await Assert.That((await vault.GetMetadataAsync("s/a")).Error.Code).IsEqualTo(SecretErrorCode.VaultSealed);
+         await Assert.That((await vault.GetVersionsAsync("s/a")).Error.Code).IsEqualTo(SecretErrorCode.VaultSealed);
+         await Assert.That((await vault.ListNamesAsync("s/")).Error.Code).IsEqualTo(SecretErrorCode.VaultSealed);
+         await Assert.That(vault.KeyRing.CreateKey("k/a").Error.Code).IsEqualTo(SecretErrorCode.VaultSealed);
+         await Assert.That(vault.KeyRing.RotateKey("k/a").Error.Code).IsEqualTo(SecretErrorCode.VaultSealed);
+         await Assert.That(vault.KeyRing.RevokeKey("k/a", 1).Error.Code).IsEqualTo(SecretErrorCode.VaultSealed);
+         await Assert.That(vault.KeyRing.ExportPrimaryKey("k/a", KeyPurpose.EnvelopeEncryption, keyDest).Error.Code).IsEqualTo(SecretErrorCode.VaultSealed);
+         await Assert.That(vault.KeyRing.ExportKeyVersion("k/a", 1, KeyPurpose.EnvelopeEncryption, keyDest).Error.Code).IsEqualTo(SecretErrorCode.VaultSealed);
+         await Assert.That(vault.KeyRing.GetPrimaryKeyInfo("k/a").Error.Code).IsEqualTo(SecretErrorCode.VaultSealed);
+
+         var sealedAudits = audit.Snapshot().Where(static e => e.Action == SecretAuditAction.AccessDenied && e.ErrorCode == SecretErrorCode.VaultSealed).ToList();
+         await Assert.That(sealedAudits.Count).IsEqualTo(12);
+
+         await Assert.That(vault.InitializeWithPassphrase("strong-pass", overwriteExisting: true).IsSuccess).IsTrue();
+         await Assert.That(vault.Generation).IsEqualTo(10ul);
+         vault.Seal();
+
+         using var reopened = new SealedFileVault(new SealedFileVaultOptions
+         {
+            FilePath = path,
+            MinimumExpectedGeneration = 10
+         });
+
+         await Assert.That(reopened.UnsealWithPassphrase("strong-pass").IsSuccess).IsTrue();
+         await Assert.That(reopened.Generation).IsEqualTo(10ul);
+      }
+      finally
+      {
+         if (Directory.Exists(dir))
+         {
+            Directory.Delete(dir, recursive: true);
+         }
+      }
+   }
 }

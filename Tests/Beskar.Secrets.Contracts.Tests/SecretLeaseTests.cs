@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using Beskar.Secrets.Contracts.Primitives;
@@ -188,5 +190,39 @@ public sealed class SecretLeaseTests
 
       using var other = SecretLease.FromUtf8("other");
       await Assert.That(() => lease.FixedTimeEquals(other)).Throws<ObjectDisposedException>();
+   }
+
+   [Test]
+   public async Task UndisposedSecretLeaseZeroesBackingMemoryWhenFinalized()
+   {
+      var backing = CreateUnreferencedLeaseAndCaptureBackingBuffer(out var weakRef);
+
+      for (var i = 0; i < 4 && weakRef.IsAlive; i++)
+      {
+         GC.Collect();
+         GC.WaitForPendingFinalizers();
+         GC.Collect();
+      }
+
+      await Assert.That(weakRef.IsAlive).IsFalse();
+      await Assert.That(backing.Array![backing.Offset]).IsEqualTo((byte)0);
+      await Assert.That(backing.Array[backing.Offset + backing.Count - 1]).IsEqualTo((byte)0);
+   }
+
+   [MethodImpl(MethodImplOptions.NoInlining)]
+   private static ArraySegment<byte> CreateUnreferencedLeaseAndCaptureBackingBuffer(out WeakReference weakRef)
+   {
+      var payload = new byte[131_072];
+      Array.Fill(payload, (byte)0x5A);
+
+      var lease = SecretLease.CopyFrom(payload);
+      weakRef = new WeakReference(lease);
+
+      if (!MemoryMarshal.TryGetArray(lease.AsMemory(), out var segment))
+      {
+         throw new InvalidOperationException("Expected array-backed MemoryOwner.");
+      }
+
+      return segment;
    }
 }

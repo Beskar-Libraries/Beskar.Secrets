@@ -70,6 +70,15 @@ public sealed class VaultSecretKeyRing : IKeyRing
       CipherAlgorithm algorithm = CipherAlgorithm.Aes256Gcm,
       KeyPurpose purpose = KeyPurpose.EnvelopeEncryption,
       TimeSpan? lifetime = null)
+      => CreateKeyAsync(keyName, algorithm, purpose, lifetime).GetAwaiter().GetResult();
+
+   /// <summary>Asynchronously creates version 1 of a vault-backed key without blocking the calling thread.</summary>
+   public async ValueTask<Result<KeyVersionInfo, SecretError>> CreateKeyAsync(
+      string keyName,
+      CipherAlgorithm algorithm = CipherAlgorithm.Aes256Gcm,
+      KeyPurpose purpose = KeyPurpose.EnvelopeEncryption,
+      TimeSpan? lifetime = null,
+      CancellationToken ct = default)
    {
       ThrowIfDisposed();
 
@@ -88,10 +97,11 @@ public sealed class VaultSecretKeyRing : IKeyRing
       }
 
       using var randomMaterial = SecretLease.CreateRandom(AeadCipher.KeySizeBytes);
-      var setResult = _vault.SetAsync(
+      var setResult = await _vault.SetAsync(
          keyName,
          randomMaterial.AsMemory(),
-         SecretPutOptions.ForEncryptionKey(timeToLive: lifetime, expectedVersion: 0)).GetAwaiter().GetResult();
+         SecretPutOptions.ForEncryptionKey(timeToLive: lifetime, expectedVersion: 0),
+         ct).ConfigureAwait(false);
 
       if (setResult.Failed)
       {
@@ -107,6 +117,14 @@ public sealed class VaultSecretKeyRing : IKeyRing
       string keyName,
       CipherAlgorithm? newAlgorithm = null,
       TimeSpan? lifetime = null)
+      => RotateKeyAsync(keyName, newAlgorithm, lifetime).GetAwaiter().GetResult();
+
+   /// <summary>Asynchronously rotates an existing vault-backed key without blocking the calling thread.</summary>
+   public async ValueTask<Result<KeyVersionInfo, SecretError>> RotateKeyAsync(
+      string keyName,
+      CipherAlgorithm? newAlgorithm = null,
+      TimeSpan? lifetime = null,
+      CancellationToken ct = default)
    {
       ThrowIfDisposed();
 
@@ -117,7 +135,7 @@ public sealed class VaultSecretKeyRing : IKeyRing
             $"VaultSecretKeyRing is bound to algorithm '{_algorithm.ToFastString()}', requested '{newAlgorithm.Value}'."));
       }
 
-      var metaResult = _vault.GetMetadataAsync(keyName).GetAwaiter().GetResult();
+      var metaResult = await _vault.GetMetadataAsync(keyName, ct).ConfigureAwait(false);
 
       if (metaResult.Failed)
       {
@@ -125,10 +143,11 @@ public sealed class VaultSecretKeyRing : IKeyRing
       }
 
       using var randomMaterial = SecretLease.CreateRandom(AeadCipher.KeySizeBytes);
-      var setResult = _vault.SetAsync(
+      var setResult = await _vault.SetAsync(
          keyName,
          randomMaterial.AsMemory(),
-         SecretPutOptions.ForEncryptionKey(timeToLive: lifetime, expectedVersion: metaResult.Success.Version)).GetAwaiter().GetResult();
+         SecretPutOptions.ForEncryptionKey(timeToLive: lifetime, expectedVersion: metaResult.Success.Version),
+         ct).ConfigureAwait(false);
 
       if (setResult.Failed)
       {
@@ -141,21 +160,40 @@ public sealed class VaultSecretKeyRing : IKeyRing
 
    /// <inheritdoc />
    public VoidResult<SecretError> RevokeKey(string keyName, uint version, bool allowRevokeActive = false)
+      => RevokeKeyAsync(keyName, version, allowRevokeActive).GetAwaiter().GetResult();
+
+   /// <summary>Asynchronously revokes a vault-backed key version without blocking the calling thread.</summary>
+   public async ValueTask<VoidResult<SecretError>> RevokeKeyAsync(
+      string keyName,
+      uint version,
+      bool allowRevokeActive = false,
+      CancellationToken ct = default)
    {
       ThrowIfDisposed();
 
+      if (version == 0)
+      {
+         return new(SecretError.KeyNotFound(keyName, version));
+      }
+
       if (!allowRevokeActive)
       {
-         var metaResult = _vault.GetMetadataAsync(keyName).GetAwaiter().GetResult();
+         var metaResult = await _vault.GetMetadataAsync(keyName, ct).ConfigureAwait(false);
 
-         if (metaResult.IsSuccess && metaResult.Success.Version == version)
+         if (metaResult.Failed)
+         {
+            return new(MapMetadataError(keyName, metaResult.Error));
+         }
+
+         if (metaResult.Success.Version == version)
          {
             return new(SecretError.OperationGuarded(
                $"Refusing to revoke active primary secret key '{keyName}' version {version.ToString(CultureInfo.InvariantCulture)}. Rotate to a new version first, or pass allowRevokeActive: true."));
          }
       }
 
-      return _vault.DestroyAsync(keyName, version).GetAwaiter().GetResult();
+      var destroyResult = await _vault.DestroyAsync(keyName, version, ct).ConfigureAwait(false);
+      return destroyResult.Failed ? new(MapMetadataError(keyName, destroyResult.Error)) : destroyResult;
    }
 
    /// <inheritdoc />
