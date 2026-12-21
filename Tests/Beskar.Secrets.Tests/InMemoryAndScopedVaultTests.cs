@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using Beskar.Secrets.Access;
 using Beskar.Secrets.Contracts.Enums;
 using Beskar.Secrets.Contracts.Interfaces;
@@ -257,6 +258,55 @@ public sealed class InMemoryAndScopedVaultTests
 
       using var stillAlive = (await root.GetAsync("payments/stripe")).Success!;
       await Assert.That(stillAlive.Lease.ExposeUtf8String()).IsEqualTo("z");
+   }
+
+   [Test]
+   public async Task SoftDeletingSecretBlocksHistoricalVersionsAndRestoresNonDestroyedVersionsOnUndelete()
+   {
+      using var vault = new InMemorySecretVault();
+
+      await vault.SetUtf8Async("db/password", "secret-v1");
+      await vault.SetUtf8Async("db/password", "secret-v2");
+      await vault.SetUtf8Async("db/password", "secret-v3");
+      await vault.DestroyAsync("db/password", version: 1);
+      await vault.DeleteAsync("db/password");
+
+      await Assert.That((await vault.GetAsync("db/password")).Error.Code).IsEqualTo(SecretErrorCode.NotFound);
+      await Assert.That((await vault.GetAsync("db/password", version: 2)).Error.Code).IsEqualTo(SecretErrorCode.NotFound);
+      await Assert.That((await vault.GetHistoricalForDecryptionAsync("db/password", version: 2)).Error.Code).IsEqualTo(SecretErrorCode.NotFound);
+      await Assert.That((await vault.GetAsync("db/password", version: 1)).Error.Code).IsEqualTo(SecretErrorCode.SecretDestroyed);
+
+      await Assert.That((await vault.UndeleteAsync("db/password")).IsSuccess).IsTrue();
+
+      using var v2 = (await vault.GetAsync("db/password", version: 2)).Success!;
+      await Assert.That(v2.Lease.ExposeUtf8String()).IsEqualTo("secret-v2");
+      await Assert.That((await vault.GetAsync("db/password", version: 1)).Error.Code).IsEqualTo(SecretErrorCode.SecretDestroyed);
+   }
+
+   [Test]
+   public async Task MetadataTagsAreReadOnlyNullTagValuesAndNonPositiveTtlAreRejectedAndSnapshotBoundsTagCount()
+   {
+      using var vault = new InMemorySecretVault();
+
+      await Assert.That((await vault.SetUtf8Async("bad/ttl", "x", new SecretPutOptions(TimeToLive: TimeSpan.Zero))).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+      await Assert.That((await vault.SetUtf8Async("bad/ttl", "x", new SecretPutOptions(TimeToLive: TimeSpan.FromSeconds(-1)))).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+      await Assert.That((await vault.SetUtf8Async("bad/tag", "x", new SecretPutOptions(Tags: new Dictionary<string, string> { ["k"] = null! }))).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+
+      var meta = (await vault.SetUtf8Async("byok/key", "material-v1", SecretPutOptions.ForEncryptionKey())).Success;
+      await Assert.That(meta.Tags is IDictionary<string, string> { IsReadOnly: false }).IsFalse();
+
+      using var snap = vault.ExportBinarySnapshot();
+      var corruptedTagCount = snap.AsSpan().ToArray();
+      var tagCountOffset = 4 + 1 + 4 + 4 + "byok/key".Length + 4 + 8 + 1 + 1 + 1;
+      BinaryPrimitives.WriteInt32BigEndian(corruptedTagCount.AsSpan(tagCountOffset, 4), 200_000_000);
+
+      var allocBefore = GC.GetAllocatedBytesForCurrentThread();
+      var restore = vault.RestoreBinarySnapshot(corruptedTagCount);
+      var allocAfter = GC.GetAllocatedBytesForCurrentThread();
+
+      await Assert.That(restore.Failed).IsTrue();
+      await Assert.That(restore.Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+      await Assert.That(allocAfter - allocBefore).IsLessThan(1_000_000L);
    }
 
    private sealed class ThrowingChangeObserver : ISecretChangeObserver

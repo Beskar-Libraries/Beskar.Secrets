@@ -27,6 +27,7 @@ public sealed class VaultSecretKeyRing : IKeyRing
    private readonly ISecretVault _vault;
    private readonly CipherAlgorithm _algorithm;
    private readonly KeyPurpose _purpose;
+   private readonly Lock _saltGate = new();
    private readonly byte[] _domainSalt;
    private readonly bool _leaveOpen;
    private bool _disposed;
@@ -72,6 +73,13 @@ public sealed class VaultSecretKeyRing : IKeyRing
    {
       ThrowIfDisposed();
 
+      if (!algorithm.IsFastDefined() || algorithm != _algorithm)
+      {
+         return new(SecretError.Create(
+            SecretErrorCode.UnsupportedAlgorithm,
+            $"VaultSecretKeyRing is bound to algorithm '{_algorithm.ToFastString()}', requested '{algorithm}'."));
+      }
+
       if (purpose != _purpose)
       {
          return new(SecretError.Create(
@@ -101,6 +109,13 @@ public sealed class VaultSecretKeyRing : IKeyRing
       TimeSpan? lifetime = null)
    {
       ThrowIfDisposed();
+
+      if (newAlgorithm.HasValue && (!newAlgorithm.Value.IsFastDefined() || newAlgorithm.Value != _algorithm))
+      {
+         return new(SecretError.Create(
+            SecretErrorCode.UnsupportedAlgorithm,
+            $"VaultSecretKeyRing is bound to algorithm '{_algorithm.ToFastString()}', requested '{newAlgorithm.Value}'."));
+      }
 
       var metaResult = _vault.GetMetadataAsync(keyName).GetAwaiter().GetResult();
 
@@ -322,15 +337,21 @@ public sealed class VaultSecretKeyRing : IKeyRing
    /// <inheritdoc />
    public void Dispose()
    {
-      if (_disposed)
+      var shouldDisposeVault = false;
+
+      lock (_saltGate)
       {
-         return;
+         if (_disposed)
+         {
+            return;
+         }
+
+         _disposed = true;
+         CryptographicOperations.ZeroMemory(_domainSalt);
+         shouldDisposeVault = !_leaveOpen;
       }
 
-      _disposed = true;
-      CryptographicOperations.ZeroMemory(_domainSalt);
-
-      if (!_leaveOpen)
+      if (shouldDisposeVault)
       {
          _vault.Dispose();
       }
@@ -351,7 +372,11 @@ public sealed class VaultSecretKeyRing : IKeyRing
       Encoding.UTF8.GetBytes(secretName, info.Slice(11, nameByteCount));
       BinaryPrimitives.WriteUInt32BigEndian(info.Slice(11 + nameByteCount, 4), version);
 
-      KeyDerivation.DeriveSubkey(secretMaterial, _domainSalt, info, destination);
+      lock (_saltGate)
+      {
+         ThrowIfDisposed();
+         KeyDerivation.DeriveSubkey(secretMaterial, _domainSalt, info, destination);
+      }
    }
 
    private static SecretError MapReadError(string keyName, uint? version, SecretError error) => error.Code switch

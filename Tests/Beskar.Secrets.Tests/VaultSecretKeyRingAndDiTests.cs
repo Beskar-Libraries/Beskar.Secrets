@@ -165,4 +165,25 @@ public sealed class VaultSecretKeyRingAndDiTests
          }
       }
    }
+
+   [Test]
+   public async Task VaultSecretKeyRingRejectsMismatchedOrUnsupportedCipherAlgorithms()
+   {
+      using var vault = new InMemorySecretVault();
+      using var ring = vault.AsKeyRing(CipherAlgorithm.Aes256Gcm);
+
+      var createMismatch = ring.CreateKey("k1", CipherAlgorithm.ChaCha20Poly1305);
+      await Assert.That(createMismatch.Failed).IsTrue();
+      await Assert.That(createMismatch.Error.Code).IsEqualTo(SecretErrorCode.UnsupportedAlgorithm);
+
+      await Assert.That(ring.CreateKey("k1", CipherAlgorithm.Aes256Gcm).IsSuccess).IsTrue();
+
+      var rotateMismatch = ring.RotateKey("k1", CipherAlgorithm.ChaCha20Poly1305);
+      await Assert.That(rotateMismatch.Failed).IsTrue();
+      await Assert.That(rotateMismatch.Error.Code).IsEqualTo(SecretErrorCode.UnsupportedAlgorithm);
+
+      var rotateInvalid = ring.RotateKey("k1", (CipherAlgorithm)250);
+      await Assert.That(rotateInvalid.Failed).IsTrue();
+      await Assert.That(rotateInvalid.Error.Code).IsEqualTo(SecretErrorCode.UnsupportedAlgorithm);
+   }
 }

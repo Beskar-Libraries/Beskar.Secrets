@@ -151,4 +151,26 @@ public sealed class SecretPolicyRuleTests
       await Assert.That(policy.IsAllowed("app/config/db", SecretPermission.None)).IsFalse();
       await Assert.That(policy.IsAllowed("", SecretPermission.Read)).IsFalse();
    }
+
+   [Test]
+   public async Task PolicySupportsMidPathWildcardsBlocksNonCanonicalSlashesAndProtectsRulesList()
+   {
+      var policy = new SecretAccessPolicy(
+         "tenant-worker",
+         [
+            SecretPolicyRule.Allow("payments/**", SecretPermission.Read),
+            SecretPolicyRule.Deny("payments/stripe", SecretPermission.Read),
+            SecretPolicyRule.Allow("tenants/**", SecretPermission.Read),
+            SecretPolicyRule.Deny("tenants/*/admin", SecretPermission.Read)
+         ]);
+
+      await Assert.That(policy.IsAllowed("payments/paypal", SecretPermission.Read)).IsTrue();
+      await Assert.That(policy.IsAllowed("payments//stripe", SecretPermission.Read)).IsFalse();
+      await Assert.That(policy.IsAllowed("payments//paypal", SecretPermission.Read)).IsFalse();
+      await Assert.That(policy.IsAllowed("tenants/acme/app", SecretPermission.Read)).IsTrue();
+      await Assert.That(policy.IsAllowed("tenants/acme/admin", SecretPermission.Read)).IsFalse();
+      await Assert.That(policy.Rules is SecretPolicyRule[]).IsFalse();
+      await Assert.That(() => SecretPolicyRule.Allow("payments/st*", SecretPermission.Read)).Throws<ArgumentException>();
+      await Assert.That(() => SecretPolicyRule.Allow("payments//stripe", SecretPermission.Read)).Throws<ArgumentException>();
+   }
 }

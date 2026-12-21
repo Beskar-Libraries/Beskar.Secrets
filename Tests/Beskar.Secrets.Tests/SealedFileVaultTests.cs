@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Buffers.Text;
 using System.Security.Cryptography;
 using System.Text;
@@ -309,6 +310,137 @@ public sealed class SealedFileVaultTests
       {
          Environment.SetEnvironmentVariable(envName, null);
 
+         if (Directory.Exists(dir))
+         {
+            Directory.Delete(dir, recursive: true);
+         }
+      }
+   }
+
+   [Test]
+   public async Task SealedFileVaultValidatesHeaderIterationsAuditsActualGenerationAndGuardsUnsealedAndStagedShamirState()
+   {
+      var dir = Path.Combine(Path.GetTempPath(), $"bsk-hardening-{Guid.NewGuid():N}");
+      Directory.CreateDirectory(dir);
+      var passPath = Path.Combine(dir, "pass.bskv");
+      var shamirPath = Path.Combine(dir, "shamir.bskv");
+
+      try
+      {
+         await Assert.That(() => new SealedFileVault(new SealedFileVaultOptions { FilePath = passPath, PassphraseIterations = 500 }))
+            .Throws<ArgumentOutOfRangeException>();
+
+         var audit = new RecordingAuditSink();
+         var passOptions = new SealedFileVaultOptions
+         {
+            FilePath = passPath,
+            PassphraseIterations = 1_000,
+            MaxFailedUnsealAttempts = 2,
+            AuditSink = audit
+         };
+
+         using (var vault = new SealedFileVault(passOptions))
+         {
+            await Assert.That(vault.InitializeWithPassphrase("good-pass").IsSuccess).IsTrue();
+            await Assert.That(vault.RotateVaultMasterKey().IsSuccess).IsTrue();
+            await Assert.That(vault.RotatePassphrase("good-pass-2").IsSuccess).IsTrue();
+            await Assert.That(vault.Generation).IsEqualTo(3ul);
+
+            await Assert.That(vault.UnsealWithPassphrase("wrong-pass").IsSuccess).IsTrue();
+            await Assert.That(vault.UnsealWithPassphrase("wrong-pass").IsSuccess).IsTrue();
+            await Assert.That(vault.IsSealed).IsFalse();
+
+            vault.Seal();
+            await Assert.That(vault.UnsealWithPassphrase("good-pass-2").IsSuccess).IsTrue();
+
+            var events = audit.Snapshot();
+            var unsealEvents = events.Where(e => e.Action == SecretAuditAction.VaultUnsealed && e.Succeeded).ToList();
+            var rotateEvents = events.Where(e => e.Action == SecretAuditAction.VaultMasterKeyRotated && e.Succeeded).ToList();
+            await Assert.That(unsealEvents[^1].Version).IsEqualTo(3u);
+            await Assert.That(rotateEvents[^1].Version).IsEqualTo(3u);
+         }
+
+         var bytes = await File.ReadAllBytesAsync(passPath);
+         BinaryPrimitives.WriteInt32BigEndian(bytes.AsSpan(15, 4), 1);
+         await File.WriteAllBytesAsync(passPath, bytes);
+
+         using (var lowIterVault = new SealedFileVault(passOptions))
+         {
+            var res = lowIterVault.UnsealWithPassphrase("good-pass-2");
+            await Assert.That(res.Failed).IsTrue();
+            await Assert.That(res.Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+         }
+
+         BinaryPrimitives.WriteInt32BigEndian(bytes.AsSpan(15, 4), int.MaxValue);
+         await File.WriteAllBytesAsync(passPath, bytes);
+
+         using (var highIterVault = new SealedFileVault(passOptions))
+         {
+            var res = highIterVault.UnsealWithPassphrase("good-pass-2");
+            await Assert.That(res.Failed).IsTrue();
+            await Assert.That(res.Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+         }
+
+         SecretLease[] realShares;
+
+         using (var shamirInit = new SealedFileVault(new SealedFileVaultOptions { FilePath = shamirPath }))
+         {
+            realShares = shamirInit.InitializeWithShamir(5, 3).Success!;
+         }
+
+         var foreignShares = ShamirSecretSharing.Split(new byte[32], 3, 2).Success!;
+
+         try
+         {
+            using var shamirReopen = new SealedFileVault(new SealedFileVaultOptions { FilePath = shamirPath });
+            await Assert.That(shamirReopen.SubmitUnsealShare(realShares[0]).Success.SubmittedShares).IsEqualTo(1);
+            await Assert.That(shamirReopen.SubmitUnsealShare(foreignShares[1]).Failed).IsTrue();
+            await Assert.That(shamirReopen.SubmitUnsealShare(realShares[1]).Success.SubmittedShares).IsEqualTo(2);
+            await Assert.That(shamirReopen.SubmitUnsealShare(realShares[2]).Success.IsUnsealed).IsTrue();
+         }
+         finally
+         {
+            foreach (var share in realShares)
+            {
+               share.Dispose();
+            }
+
+            foreach (var share in foreignShares)
+            {
+               share.Dispose();
+            }
+         }
+      }
+      finally
+      {
+         if (Directory.Exists(dir))
+         {
+            Directory.Delete(dir, recursive: true);
+         }
+      }
+   }
+
+   [Test]
+   public async Task CredentialFileRootKeyProviderRejectsOversizedFiles()
+   {
+      var dir = Path.Combine(Path.GetTempPath(), $"bsk-bigcred-{Guid.NewGuid():N}");
+      Directory.CreateDirectory(dir);
+      var bigFile = Path.Combine(dir, "oversized.key");
+
+      try
+      {
+         var validKey = new byte[32];
+         RandomNumberGenerator.Fill(validKey);
+         var padded = new string(' ', 8192) + Convert.ToBase64String(validKey);
+         await File.WriteAllTextAsync(bigFile, padded);
+         var provider = new CredentialFileRootKeyProvider(bigFile);
+         var result = await provider.LoadRootKeyAsync();
+
+         await Assert.That(result.Failed).IsTrue();
+         await Assert.That(result.Error.Code).IsEqualTo(SecretErrorCode.InvalidUnsealKey);
+      }
+      finally
+      {
          if (Directory.Exists(dir))
          {
             Directory.Delete(dir, recursive: true);

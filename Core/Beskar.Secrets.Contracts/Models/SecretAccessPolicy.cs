@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using Beskar.Secrets.Contracts.Enums;
 
 namespace Beskar.Secrets.Contracts.Models;
@@ -8,6 +9,7 @@ namespace Beskar.Secrets.Contracts.Models;
 public sealed class SecretAccessPolicy
 {
    private readonly SecretPolicyRule[] _rules;
+   private readonly ReadOnlyCollection<SecretPolicyRule> _readOnlyRules;
 
    /// <summary>Initializes a new <see cref="SecretAccessPolicy"/> for a named service or principal.</summary>
    public SecretAccessPolicy(string principalName, IEnumerable<SecretPolicyRule> rules)
@@ -24,21 +26,19 @@ public sealed class SecretAccessPolicy
             throw new ArgumentException("Policy rule has an undefined effect.", nameof(rules));
          }
 
-         if (string.IsNullOrWhiteSpace(materialized[i].PathPattern))
-         {
-            throw new ArgumentException("Policy rule path pattern must not be empty.", nameof(rules));
-         }
+         SecretPolicyRule.ValidatePattern(materialized[i].PathPattern, nameof(rules));
       }
 
       PrincipalName = principalName;
       _rules = materialized;
+      _readOnlyRules = Array.AsReadOnly(materialized);
    }
 
    /// <summary>Gets the logical principal or service identity bound to this policy.</summary>
    public string PrincipalName { get; }
 
    /// <summary>Gets the immutable list of rules evaluated by this policy.</summary>
-   public IReadOnlyList<SecretPolicyRule> Rules => _rules;
+   public IReadOnlyList<SecretPolicyRule> Rules => _readOnlyRules;
 
    /// <summary>
    /// Evaluates whether <paramref name="permission"/> is permitted on <paramref name="secretPath"/>.

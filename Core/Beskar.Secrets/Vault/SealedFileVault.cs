@@ -31,6 +31,10 @@ public sealed class SealedFileVault : ISecretVault
    private const byte SealModeShamir = 3;
    private const int SaltSizeBytes = 32;
 
+   private const int MinPassphraseIterations = 1_000;
+   private const int MaxPassphraseIterations = 10_000_000;
+   private const long MaxVaultFileBytes = 256L * 1024 * 1024;
+
    private const int HeaderSizeBytes =
       4 +
       1 +
@@ -69,6 +73,14 @@ public sealed class SealedFileVault : ISecretVault
    {
       ArgumentNullException.ThrowIfNull(options);
       ArgumentException.ThrowIfNullOrWhiteSpace(options.FilePath);
+
+      if (!options.Algorithm.IsFastDefined())
+      {
+         throw new ArgumentOutOfRangeException(nameof(options), "Unsupported vault cipher algorithm.");
+      }
+
+      ArgumentOutOfRangeException.ThrowIfLessThan(options.PassphraseIterations, MinPassphraseIterations);
+      ArgumentOutOfRangeException.ThrowIfGreaterThan(options.PassphraseIterations, MaxPassphraseIterations);
 
       _options = options;
       _secrets = new InMemorySecretVault(options.TimeProvider, options.AuditSink);
@@ -140,9 +152,19 @@ public sealed class SealedFileVault : ISecretVault
          RandomNumberGenerator.Fill(salt);
 
          var unsealKek = PinnedSecretBuffer.Allocate(AeadCipher.KeySizeBytes, attemptOsLock: true);
-         var vmk = PinnedSecretBuffer.CreateRandom(AeadCipher.KeySizeBytes, attemptOsLock: true);
+         PinnedSecretBuffer? vmk = null;
 
-         KeyDerivation.DeriveKeyFromPassphrase(passphrase, salt, _options.PassphraseIterations, unsealKek.AsMutableSpan());
+         try
+         {
+            vmk = PinnedSecretBuffer.CreateRandom(AeadCipher.KeySizeBytes, attemptOsLock: true);
+            KeyDerivation.DeriveKeyFromPassphrase(passphrase, salt, _options.PassphraseIterations, unsealKek.AsMutableSpan());
+         }
+         catch
+         {
+            unsealKek.Dispose();
+            vmk?.Dispose();
+            throw;
+         }
 
          _sealMode = SealModePassphrase;
          _generation = 0;
@@ -160,7 +182,7 @@ public sealed class SealedFileVault : ISecretVault
             return persistResult;
          }
 
-         EmitAudit(SecretAuditAction.VaultUnsealed, _options.FilePath, 0, succeeded: true);
+         EmitAudit(SecretAuditAction.VaultUnsealed, _options.FilePath, GetAuditGeneration(), succeeded: true);
          return new();
       }
    }
@@ -208,7 +230,7 @@ public sealed class SealedFileVault : ISecretVault
             return persistResult;
          }
 
-         EmitAudit(SecretAuditAction.VaultUnsealed, _options.FilePath, 0, succeeded: true);
+         EmitAudit(SecretAuditAction.VaultUnsealed, _options.FilePath, GetAuditGeneration(), succeeded: true);
          return new();
       }
    }
@@ -277,7 +299,7 @@ public sealed class SealedFileVault : ISecretVault
                return new(persistResult.Error);
             }
 
-            EmitAudit(SecretAuditAction.VaultUnsealed, _options.FilePath, 0, succeeded: true);
+            EmitAudit(SecretAuditAction.VaultUnsealed, _options.FilePath, GetAuditGeneration(), succeeded: true);
             return splitResult;
          }
       }
@@ -321,6 +343,25 @@ public sealed class SealedFileVault : ISecretVault
          }
 
          var info = inspect.Success;
+
+         if (info.SecretLength != AeadCipher.KeySizeBytes)
+         {
+            RecordFailedUnsealLocked();
+            EmitAudit(SecretAuditAction.UnsealFailed, _options.FilePath, 0, succeeded: false, SecretErrorCode.InvalidUnsealKey);
+            return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Shamir unseal share secret length must be 32 bytes."));
+         }
+
+         if (_stagedShamirShares.Count > 0)
+         {
+            var first = ShamirSecretSharing.InspectShare(_stagedShamirShares[0].AsSpan()).Success;
+
+            if (info.Threshold != first.Threshold || info.TotalShares != first.TotalShares)
+            {
+               RecordFailedUnsealLocked();
+               EmitAudit(SecretAuditAction.UnsealFailed, _options.FilePath, 0, succeeded: false, SecretErrorCode.InvalidUnsealKey);
+               return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Submitted Shamir share does not match staged share threshold or total share count."));
+            }
+         }
 
          for (var i = 0; i < _stagedShamirShares.Count; i++)
          {
@@ -395,6 +436,11 @@ public sealed class SealedFileVault : ISecretVault
       {
          ThrowIfDisposed();
 
+         if (_isUnsealed)
+         {
+            return new();
+         }
+
          var lockoutError = CheckLockoutLocked();
 
          if (lockoutError.Failed)
@@ -424,6 +470,11 @@ public sealed class SealedFileVault : ISecretVault
       lock (_gate)
       {
          ThrowIfDisposed();
+
+         if (_isUnsealed)
+         {
+            return new();
+         }
 
          var lockoutError = CheckLockoutLocked();
 
@@ -469,7 +520,16 @@ public sealed class SealedFileVault : ISecretVault
          RandomNumberGenerator.Fill(newSalt);
 
          var newUnsealKek = PinnedSecretBuffer.Allocate(AeadCipher.KeySizeBytes, attemptOsLock: true);
-         KeyDerivation.DeriveKeyFromPassphrase(newPassphrase, newSalt, _options.PassphraseIterations, newUnsealKek.AsMutableSpan());
+
+         try
+         {
+            KeyDerivation.DeriveKeyFromPassphrase(newPassphrase, newSalt, _options.PassphraseIterations, newUnsealKek.AsMutableSpan());
+         }
+         catch
+         {
+            newUnsealKek.Dispose();
+            throw;
+         }
 
          _sealMode = SealModePassphrase;
          _kdfIterations = _options.PassphraseIterations;
@@ -495,7 +555,7 @@ public sealed class SealedFileVault : ISecretVault
             CryptographicOperations.ZeroMemory(previousSalt);
          }
 
-         EmitAudit(SecretAuditAction.VaultMasterKeyRotated, _options.FilePath, 0, succeeded: true);
+         EmitAudit(SecretAuditAction.VaultMasterKeyRotated, _options.FilePath, GetAuditGeneration(), succeeded: true);
          return new();
       }
    }
@@ -527,7 +587,7 @@ public sealed class SealedFileVault : ISecretVault
          }
 
          previousVmk.Dispose();
-         EmitAudit(SecretAuditAction.VaultMasterKeyRotated, _options.FilePath, 0, succeeded: true);
+         EmitAudit(SecretAuditAction.VaultMasterKeyRotated, _options.FilePath, GetAuditGeneration(), succeeded: true);
          return new();
       }
    }
@@ -547,8 +607,9 @@ public sealed class SealedFileVault : ISecretVault
             return;
          }
 
+         var currentGen = GetAuditGeneration();
          ClearSensitiveStateLocked();
-         EmitAudit(SecretAuditAction.VaultSealed, _options.FilePath, 0, succeeded: true);
+         EmitAudit(SecretAuditAction.VaultSealed, _options.FilePath, currentGen, succeeded: true);
       }
    }
 
@@ -1046,6 +1107,13 @@ public sealed class SealedFileVault : ISecretVault
 
       try
       {
+         var info = new FileInfo(_options.FilePath);
+
+         if (info.Length > MaxVaultFileBytes)
+         {
+            return new(SecretError.CorruptedData("Sealed vault file exceeds maximum supported size."));
+         }
+
          return new(File.ReadAllBytes(_options.FilePath));
       }
       catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -1083,6 +1151,12 @@ public sealed class SealedFileVault : ISecretVault
       }
 
       var algorithm = (CipherAlgorithm)reader.ReadByte();
+
+      if (!algorithm.IsFastDefined())
+      {
+         return new(SecretError.Create(SecretErrorCode.UnsupportedAlgorithm, "Unsupported cipher algorithm in vault file header."));
+      }
+
       var sealMode = reader.ReadByte();
       var fileGeneration = reader.ReadBigEndian<ulong>();
       var iterations = reader.ReadBigEndian<int>();
@@ -1097,6 +1171,11 @@ public sealed class SealedFileVault : ISecretVault
       if (ciphertextLength < 8 || reader.BytesRemaining != ciphertextLength)
       {
          return new(SecretError.CorruptedData("Vault file ciphertext length mismatch."));
+      }
+
+      if (sealMode == SealModePassphrase && (iterations < MinPassphraseIterations || iterations > MaxPassphraseIterations))
+      {
+         return new(SecretError.CorruptedData("Vault file passphrase iteration count is out of allowed bounds."));
       }
 
       var requiredGeneration = Math.Max(_generation, _options.MinimumExpectedGeneration);
@@ -1142,7 +1221,7 @@ public sealed class SealedFileVault : ISecretVault
          {
             RecordFailedUnsealLocked();
             SecretMetrics.RecordAuthFailure("vault_unseal");
-            EmitAudit(SecretAuditAction.UnsealFailed, _options.FilePath, 0, succeeded: false, SecretErrorCode.InvalidUnsealKey);
+            EmitAudit(SecretAuditAction.UnsealFailed, _options.FilePath, GetAuditGeneration(), succeeded: false, SecretErrorCode.InvalidUnsealKey);
             return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Invalid vault unseal credential or corrupted header."));
          }
 
@@ -1157,7 +1236,7 @@ public sealed class SealedFileVault : ISecretVault
             if (decResult.Failed)
             {
                SecretMetrics.RecordAuthFailure("vault_payload");
-               EmitAudit(SecretAuditAction.UnsealFailed, _options.FilePath, 0, succeeded: false, SecretErrorCode.AuthenticationFailed);
+               EmitAudit(SecretAuditAction.UnsealFailed, _options.FilePath, GetAuditGeneration(), succeeded: false, SecretErrorCode.AuthenticationFailed);
                return decResult;
             }
 
@@ -1165,7 +1244,7 @@ public sealed class SealedFileVault : ISecretVault
             var secretsLen = payloadReader.ReadBigEndian<int>();
             var keyRingLen = payloadReader.ReadBigEndian<int>();
 
-            if (secretsLen < 0 || keyRingLen < 0 || secretsLen + keyRingLen != payloadReader.BytesRemaining)
+            if (secretsLen < 0 || keyRingLen < 0 || (long)secretsLen + keyRingLen != payloadReader.BytesRemaining)
             {
                return new(SecretError.CorruptedData("Decrypted vault sections are malformed."));
             }
@@ -1200,7 +1279,7 @@ public sealed class SealedFileVault : ISecretVault
             _isUnsealed = true;
             committed = true;
 
-            EmitAudit(SecretAuditAction.VaultUnsealed, _options.FilePath, 0, succeeded: true);
+            EmitAudit(SecretAuditAction.VaultUnsealed, _options.FilePath, GetAuditGeneration(), succeeded: true);
             return new();
          }
          finally
@@ -1429,6 +1508,9 @@ public sealed class SealedFileVault : ISecretVault
          _kdfSalt = null;
       }
    }
+
+   private uint GetAuditGeneration()
+      => (uint)Math.Min(_generation, uint.MaxValue);
 
    private void EmitAudit(
       SecretAuditAction action,

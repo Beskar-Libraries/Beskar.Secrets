@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -215,6 +216,11 @@ public sealed class InMemorySecretVault : ISecretVault
       ReadOnlySpan<byte> value,
       SecretPutOptions options = default)
    {
+      if (options.TimeToLive.HasValue && options.TimeToLive.Value <= TimeSpan.Zero)
+      {
+         return new(SecretError.InvalidArgument("TimeToLive must be positive when specified."));
+      }
+
       var now = _timeProvider.GetUtcNow();
       DateTimeOffset? expiresAt = options.TimeToLive.HasValue ? now.Add(options.TimeToLive.Value) : null;
       return SetDeterministic(name, value, now, expiresAt, options.ExpectedVersion, options.MaxVersions, options.Tags);
@@ -540,20 +546,31 @@ public sealed class InMemorySecretVault : ISecretVault
       }
 
       var restored = new Dictionary<string, List<StoredSecretRecord>>(StringComparer.Ordinal);
+      var committed = false;
 
       try
       {
          for (var i = 0; i < count; i++)
          {
+            if (reader.BytesRemaining < 4)
+            {
+               return new(SecretError.CorruptedData("Truncated secret entry in snapshot."));
+            }
+
             var nameLen = reader.ReadBigEndian<int>();
 
             if (nameLen <= 0 || nameLen > reader.BytesRemaining)
             {
-               DisposeDictionary(restored);
                return new(SecretError.CorruptedData("Invalid secret name length in snapshot."));
             }
 
             var name = Encoding.UTF8.GetString(reader.ReadBytes(nameLen));
+
+            if (string.IsNullOrWhiteSpace(name))
+            {
+               return new(SecretError.CorruptedData("Secret name in snapshot must not be empty."));
+            }
+
             var secretVersion = reader.ReadBigEndian<uint>();
             var createdTicks = reader.ReadBigEndian<long>();
             var hasExpiry = reader.ReadByte() != 0;
@@ -562,33 +579,45 @@ public sealed class InMemorySecretVault : ISecretVault
             var isDestroyed = reader.ReadByte() != 0;
             var tagCount = reader.ReadBigEndian<int>();
 
-            if (tagCount < 0)
+            if (tagCount < 0 || tagCount > reader.BytesRemaining / 8)
             {
-               DisposeDictionary(restored);
                return new(SecretError.CorruptedData("Invalid tag count in snapshot."));
             }
 
-            Dictionary<string, string>? tags = null;
+            IReadOnlyDictionary<string, string>? tags = null;
 
             if (tagCount > 0)
             {
-               tags = new Dictionary<string, string>(tagCount, StringComparer.Ordinal);
+               var tagDict = new Dictionary<string, string>(tagCount, StringComparer.Ordinal);
 
                for (var t = 0; t < tagCount; t++)
                {
                   var kLen = reader.ReadBigEndian<int>();
+
+                  if (kLen < 0 || kLen > reader.BytesRemaining)
+                  {
+                     return new(SecretError.CorruptedData("Invalid tag key length in snapshot."));
+                  }
+
                   var k = Encoding.UTF8.GetString(reader.ReadBytes(kLen));
                   var vLen = reader.ReadBigEndian<int>();
+
+                  if (vLen < 0 || vLen > reader.BytesRemaining)
+                  {
+                     return new(SecretError.CorruptedData("Invalid tag value length in snapshot."));
+                  }
+
                   var v = Encoding.UTF8.GetString(reader.ReadBytes(vLen));
-                  tags[k] = v;
+                  tagDict[k] = v;
                }
+
+               tags = new ReadOnlyDictionary<string, string>(tagDict);
             }
 
             var valueLen = reader.ReadBigEndian<int>();
 
             if (valueLen < 0 || valueLen > reader.BytesRemaining)
             {
-               DisposeDictionary(restored);
                return new(SecretError.CorruptedData("Invalid secret value length in snapshot."));
             }
 
@@ -613,45 +642,62 @@ public sealed class InMemorySecretVault : ISecretVault
 
             list.Add(new StoredSecretRecord(metadata, lease));
          }
+
+         if (reader.BytesRemaining != 0)
+         {
+            return new(SecretError.CorruptedData("Vault snapshot contains unexpected trailing bytes."));
+         }
+
+         ISecretChangeObserver[] observersSnapshot = [];
+         List<SecretChangeEvent>? pendingEvents = null;
+
+         lock (_gate)
+         {
+            ThrowIfDisposed();
+
+            if (notifyObservers && _observers.Count > 0)
+            {
+               var now = _timeProvider.GetUtcNow();
+               pendingEvents = ComputeSnapshotDiffEvents(_secrets, restored, now);
+               observersSnapshot = SnapshotObserversLocked();
+            }
+
+            DisposeDictionary(_secrets);
+            _secrets.Clear();
+
+            foreach (var pair in restored)
+            {
+               _secrets[pair.Key] = pair.Value;
+            }
+
+            committed = true;
+         }
+
+         if (pendingEvents is not null)
+         {
+            for (var i = 0; i < pendingEvents.Count; i++)
+            {
+               NotifyObservers(observersSnapshot, pendingEvents[i]);
+            }
+         }
+
+         return new();
+      }
+      catch (ObjectDisposedException)
+      {
+         throw;
       }
       catch
       {
-         DisposeDictionary(restored);
          return new(SecretError.CorruptedData("Vault snapshot failed to decode."));
       }
-
-      ISecretChangeObserver[] observersSnapshot = [];
-      List<SecretChangeEvent>? pendingEvents = null;
-
-      lock (_gate)
+      finally
       {
-         ThrowIfDisposed();
-
-         if (notifyObservers && _observers.Count > 0)
+         if (!committed)
          {
-            var now = _timeProvider.GetUtcNow();
-            pendingEvents = ComputeSnapshotDiffEvents(_secrets, restored, now);
-            observersSnapshot = SnapshotObserversLocked();
-         }
-
-         DisposeDictionary(_secrets);
-         _secrets.Clear();
-
-         foreach (var pair in restored)
-         {
-            _secrets[pair.Key] = pair.Value;
+            DisposeDictionary(restored);
          }
       }
-
-      if (pendingEvents is not null)
-      {
-         for (var i = 0; i < pendingEvents.Count; i++)
-         {
-            NotifyObservers(observersSnapshot, pendingEvents[i]);
-         }
-      }
-
-      return new();
    }
 
    /// <summary>Clears and securely zeroes all stored secrets in memory.</summary>
@@ -687,6 +733,12 @@ public sealed class InMemorySecretVault : ISecretVault
       SecretPutOptions options,
       out SecretChangeEvent? pendingEvent)
    {
+      if (options.TimeToLive.HasValue && options.TimeToLive.Value <= TimeSpan.Zero)
+      {
+         pendingEvent = null;
+         return new(SecretError.InvalidArgument("TimeToLive must be positive when specified."));
+      }
+
       var now = _timeProvider.GetUtcNow();
       DateTimeOffset? expiresAt = options.TimeToLive.HasValue ? now.Add(options.TimeToLive.Value) : null;
       return SetDeterministicCore(name, value, now, expiresAt, options.ExpectedVersion, options.MaxVersions, options.Tags, out pendingEvent, out _);
@@ -742,6 +794,17 @@ public sealed class InMemorySecretVault : ISecretVault
          return new(SecretError.InvalidArgument("MaxVersions must not be negative."));
       }
 
+      if (tags is not null)
+      {
+         foreach (var pair in tags)
+         {
+            if (pair.Key is null || pair.Value is null)
+            {
+               return new(SecretError.InvalidArgument("Secret metadata tag keys and values must not be null."));
+            }
+         }
+      }
+
       SecretMetadata metadata;
 
       lock (_gate)
@@ -750,6 +813,11 @@ public sealed class InMemorySecretVault : ISecretVault
 
          _secrets.TryGetValue(name, out var versions);
          var currentVersion = versions is { Count: > 0 } ? versions[^1].Metadata.Version : 0u;
+
+         if (currentVersion == uint.MaxValue)
+         {
+            return new(SecretError.VersionConflict($"Secret '{name}' has reached the maximum version limit."));
+         }
 
          if (expectedVersion.HasValue && expectedVersion.Value != currentVersion)
          {
@@ -837,7 +905,11 @@ public sealed class InMemorySecretVault : ISecretVault
             return new(SecretError.NotFound(name));
          }
 
-         latest.Metadata = latest.Metadata with { IsDeleted = true };
+         for (var i = 0; i < versions.Count; i++)
+         {
+            versions[i].Metadata = versions[i].Metadata with { IsDeleted = true };
+         }
+
          var affectedVersion = latest.Metadata.Version;
 
          EmitAudit(SecretAuditAction.SecretDeleted, name, affectedVersion, succeeded: true);
@@ -883,7 +955,14 @@ public sealed class InMemorySecretVault : ISecretVault
             return new();
          }
 
-         latest.Metadata = latest.Metadata with { IsDeleted = false };
+         for (var i = 0; i < versions.Count; i++)
+         {
+            if (!versions[i].Metadata.IsDestroyed)
+            {
+               versions[i].Metadata = versions[i].Metadata with { IsDeleted = false };
+            }
+         }
+
          var affectedVersion = latest.Metadata.Version;
 
          EmitAudit(SecretAuditAction.SecretUndeleted, name, affectedVersion, succeeded: true);
@@ -968,7 +1047,7 @@ public sealed class InMemorySecretVault : ISecretVault
          && tags.TryGetValue(SecretPutOptions.RetainAllVersionsTag, out var flag)
          && string.Equals(flag, "true", StringComparison.OrdinalIgnoreCase);
 
-   private static Dictionary<string, string>? CopyTags(
+   private static IReadOnlyDictionary<string, string>? CopyTags(
       IReadOnlyDictionary<string, string>? tags,
       bool preserveRetainProtection = false)
    {
@@ -992,7 +1071,7 @@ public sealed class InMemorySecretVault : ISecretVault
          copy[SecretPutOptions.RetainAllVersionsTag] = "true";
       }
 
-      return copy;
+      return new ReadOnlyDictionary<string, string>(copy);
    }
 
    private static List<SecretChangeEvent> ComputeSnapshotDiffEvents(

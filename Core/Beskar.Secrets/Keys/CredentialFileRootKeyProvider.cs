@@ -15,6 +15,8 @@ namespace Beskar.Secrets.Keys;
 /// </summary>
 public sealed class CredentialFileRootKeyProvider : IRootKeyProvider
 {
+   private const int MaxCredentialFileBytes = 4096;
+
    private readonly string _filePath;
 
    /// <summary>Initializes a new <see cref="CredentialFileRootKeyProvider"/> targeting <paramref name="filePath"/>.</summary>
@@ -32,24 +34,45 @@ public sealed class CredentialFileRootKeyProvider : IRootKeyProvider
          return new(SecretError.NotFound(_filePath));
       }
 
-      byte[] rawBytes;
+      var buffer = new byte[MaxCredentialFileBytes + 1];
+      var totalRead = 0;
 
       try
       {
-         rawBytes = await File.ReadAllBytesAsync(_filePath, ct).ConfigureAwait(false);
+         await using var stream = new FileStream(
+            _filePath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            bufferSize: 512,
+            useAsync: true);
+
+         while (totalRead < buffer.Length)
+         {
+            var read = await stream.ReadAsync(buffer.AsMemory(totalRead, buffer.Length - totalRead), ct).ConfigureAwait(false);
+
+            if (read == 0)
+            {
+               break;
+            }
+
+            totalRead += read;
+         }
+
+         if (totalRead > MaxCredentialFileBytes)
+         {
+            return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Credential file exceeds maximum supported root key length."));
+         }
+
+         return DecodeKeyBytes(buffer.AsSpan(0, totalRead));
       }
       catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
       {
          return new(SecretError.StorageFailure($"Failed to read credential file '{_filePath}': {ex.Message}"));
       }
-
-      try
-      {
-         return DecodeKeyBytes(rawBytes);
-      }
       finally
       {
-         CryptographicOperations.ZeroMemory(rawBytes);
+         CryptographicOperations.ZeroMemory(buffer);
       }
    }
 
