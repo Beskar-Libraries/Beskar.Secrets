@@ -51,6 +51,7 @@ public sealed class SealedFileVault : ISecretVault
       4;
 
    private readonly SealedFileVaultOptions _options;
+   private readonly int _maxAcceptedPassphraseIterations;
    private readonly Lock _gate = new();
    private readonly InMemorySecretVault _secrets;
    private readonly InMemoryKeyRing _keyRing;
@@ -73,6 +74,8 @@ public sealed class SealedFileVault : ISecretVault
    {
       ArgumentNullException.ThrowIfNull(options);
       ArgumentException.ThrowIfNullOrWhiteSpace(options.FilePath);
+      ArgumentNullException.ThrowIfNull(options.TimeProvider, nameof(options));
+      ArgumentNullException.ThrowIfNull(options.AuditSink, nameof(options));
 
       if (!options.Algorithm.IsFastDefined())
       {
@@ -81,8 +84,17 @@ public sealed class SealedFileVault : ISecretVault
 
       ArgumentOutOfRangeException.ThrowIfLessThan(options.PassphraseIterations, MinPassphraseIterations);
       ArgumentOutOfRangeException.ThrowIfGreaterThan(options.PassphraseIterations, MaxPassphraseIterations);
+      ArgumentOutOfRangeException.ThrowIfLessThan(options.MaxAcceptedPassphraseIterations, MinPassphraseIterations);
+      ArgumentOutOfRangeException.ThrowIfGreaterThan(options.MaxAcceptedPassphraseIterations, MaxPassphraseIterations);
+      ArgumentOutOfRangeException.ThrowIfNegative(options.MaxFailedUnsealAttempts);
+
+      if (options.MaxFailedUnsealAttempts > 0 && options.UnsealLockoutDuration <= TimeSpan.Zero)
+      {
+         throw new ArgumentOutOfRangeException(nameof(options), "UnsealLockoutDuration must be positive when MaxFailedUnsealAttempts is enabled.");
+      }
 
       _options = options;
+      _maxAcceptedPassphraseIterations = Math.Max(options.MaxAcceptedPassphraseIterations, options.PassphraseIterations);
       _secrets = new InMemorySecretVault(options.TimeProvider, options.AuditSink);
       _keyRing = new InMemoryKeyRing(options.TimeProvider, options.AuditSink);
       _keyRingFacade = new SealedVaultKeyRing(this);
@@ -134,6 +146,9 @@ public sealed class SealedFileVault : ISecretVault
          return new(SecretError.InvalidArgument("Passphrase must not be empty."));
       }
 
+      VoidResult<SecretError> result;
+      SecretAuditEvent? pendingAudit = null;
+
       lock (_gate)
       {
          ThrowIfDisposed();
@@ -141,50 +156,60 @@ public sealed class SealedFileVault : ISecretVault
          if (!overwriteExisting && File.Exists(_options.FilePath))
          {
             SecretMetrics.RecordGuardedOperation("vault_overwrite_blocked");
-            EmitAudit(SecretAuditAction.OperationGuarded, _options.FilePath, 0, succeeded: false, SecretErrorCode.OperationGuarded);
-            return new(SecretError.OperationGuarded(
+            pendingAudit = CreateAuditEvent(SecretAuditAction.OperationGuarded, _options.FilePath, 0, succeeded: false, SecretErrorCode.OperationGuarded);
+            result = new(SecretError.OperationGuarded(
                $"Vault file '{_options.FilePath}' already exists. Unseal the existing vault instead of re-initializing, or pass overwriteExisting: true explicitly."));
          }
-
-         ClearSensitiveStateLocked();
-
-         var salt = new byte[SaltSizeBytes];
-         RandomNumberGenerator.Fill(salt);
-
-         var unsealKek = PinnedSecretBuffer.Allocate(AeadCipher.KeySizeBytes, attemptOsLock: true);
-         PinnedSecretBuffer? vmk = null;
-
-         try
+         else
          {
-            vmk = PinnedSecretBuffer.CreateRandom(AeadCipher.KeySizeBytes, attemptOsLock: true);
-            KeyDerivation.DeriveKeyFromPassphrase(passphrase, salt, _options.PassphraseIterations, unsealKek.AsMutableSpan());
-         }
-         catch
-         {
-            unsealKek.Dispose();
-            vmk?.Dispose();
-            throw;
-         }
-
-         _sealMode = SealModePassphrase;
-         _generation = ResolveInitialGenerationBase();
-         _kdfIterations = _options.PassphraseIterations;
-         _kdfSalt = salt;
-         _unsealKek = unsealKek;
-         _vaultMasterKey = vmk;
-         _isUnsealed = true;
-
-         var persistResult = PersistAtomicLocked();
-
-         if (persistResult.Failed)
-         {
+            var previousGeneration = _generation;
             ClearSensitiveStateLocked();
-            return persistResult;
-         }
 
-         EmitAudit(SecretAuditAction.VaultUnsealed, _options.FilePath, GetAuditGeneration(), succeeded: true);
-         return new();
+            var salt = new byte[SaltSizeBytes];
+            RandomNumberGenerator.Fill(salt);
+
+            var unsealKek = PinnedSecretBuffer.Allocate(AeadCipher.KeySizeBytes, attemptOsLock: true);
+            PinnedSecretBuffer? vmk = null;
+
+            try
+            {
+               vmk = PinnedSecretBuffer.CreateRandom(AeadCipher.KeySizeBytes, attemptOsLock: true);
+               KeyDerivation.DeriveKeyFromPassphrase(passphrase, salt, _options.PassphraseIterations, unsealKek.AsMutableSpan());
+            }
+            catch
+            {
+               unsealKek.Dispose();
+               vmk?.Dispose();
+               throw;
+            }
+
+            _sealMode = SealModePassphrase;
+            _generation = ResolveInitialGenerationBase();
+            _kdfIterations = _options.PassphraseIterations;
+            _kdfSalt = salt;
+            _unsealKek = unsealKek;
+            _vaultMasterKey = vmk;
+            _isUnsealed = true;
+
+            var persistResult = PersistAtomicLocked(out var persistAudit);
+
+            if (persistResult.Failed)
+            {
+               ClearSensitiveStateLocked();
+               _generation = previousGeneration;
+               pendingAudit = persistAudit;
+               result = persistResult;
+            }
+            else
+            {
+               pendingAudit = CreateAuditEvent(SecretAuditAction.VaultUnsealed, _options.FilePath, GetAuditGeneration(), succeeded: true);
+               result = new();
+            }
+         }
       }
+
+      RecordAuditIfPresent(pendingAudit);
+      return result;
    }
 
    /// <summary>
@@ -200,6 +225,9 @@ public sealed class SealedFileVault : ISecretVault
          return new(SecretError.InvalidArgument("Master key must be exactly 32 bytes."));
       }
 
+      VoidResult<SecretError> result;
+      SecretAuditEvent? pendingAudit = null;
+
       lock (_gate)
       {
          ThrowIfDisposed();
@@ -207,32 +235,42 @@ public sealed class SealedFileVault : ISecretVault
          if (!overwriteExisting && File.Exists(_options.FilePath))
          {
             SecretMetrics.RecordGuardedOperation("vault_overwrite_blocked");
-            EmitAudit(SecretAuditAction.OperationGuarded, _options.FilePath, 0, succeeded: false, SecretErrorCode.OperationGuarded);
-            return new(SecretError.OperationGuarded(
+            pendingAudit = CreateAuditEvent(SecretAuditAction.OperationGuarded, _options.FilePath, 0, succeeded: false, SecretErrorCode.OperationGuarded);
+            result = new(SecretError.OperationGuarded(
                $"Vault file '{_options.FilePath}' already exists. Unseal the existing vault instead of re-initializing, or pass overwriteExisting: true explicitly."));
          }
-
-         ClearSensitiveStateLocked();
-
-         _sealMode = SealModeMasterKey;
-         _generation = ResolveInitialGenerationBase();
-         _kdfIterations = 0;
-         _kdfSalt = new byte[SaltSizeBytes];
-         _unsealKek = PinnedSecretBuffer.CopyFrom(masterKey, attemptOsLock: true);
-         _vaultMasterKey = PinnedSecretBuffer.CreateRandom(AeadCipher.KeySizeBytes, attemptOsLock: true);
-         _isUnsealed = true;
-
-         var persistResult = PersistAtomicLocked();
-
-         if (persistResult.Failed)
+         else
          {
+            var previousGeneration = _generation;
             ClearSensitiveStateLocked();
-            return persistResult;
-         }
 
-         EmitAudit(SecretAuditAction.VaultUnsealed, _options.FilePath, GetAuditGeneration(), succeeded: true);
-         return new();
+            _sealMode = SealModeMasterKey;
+            _generation = ResolveInitialGenerationBase();
+            _kdfIterations = 0;
+            _kdfSalt = new byte[SaltSizeBytes];
+            _unsealKek = PinnedSecretBuffer.CopyFrom(masterKey, attemptOsLock: true);
+            _vaultMasterKey = PinnedSecretBuffer.CreateRandom(AeadCipher.KeySizeBytes, attemptOsLock: true);
+            _isUnsealed = true;
+
+            var persistResult = PersistAtomicLocked(out var persistAudit);
+
+            if (persistResult.Failed)
+            {
+               ClearSensitiveStateLocked();
+               _generation = previousGeneration;
+               pendingAudit = persistAudit;
+               result = persistResult;
+            }
+            else
+            {
+               pendingAudit = CreateAuditEvent(SecretAuditAction.VaultUnsealed, _options.FilePath, GetAuditGeneration(), succeeded: true);
+               result = new();
+            }
+         }
       }
+
+      RecordAuditIfPresent(pendingAudit);
+      return result;
    }
 
    /// <summary>
@@ -258,6 +296,9 @@ public sealed class SealedFileVault : ISecretVault
             return splitResult;
          }
 
+         Result<SecretLease[], SecretError> result;
+         SecretAuditEvent? pendingAudit = null;
+
          lock (_gate)
          {
             ThrowIfDisposed();
@@ -270,38 +311,48 @@ public sealed class SealedFileVault : ISecretVault
                }
 
                SecretMetrics.RecordGuardedOperation("vault_overwrite_blocked");
-               EmitAudit(SecretAuditAction.OperationGuarded, _options.FilePath, 0, succeeded: false, SecretErrorCode.OperationGuarded);
-               return new(SecretError.OperationGuarded(
+               pendingAudit = CreateAuditEvent(SecretAuditAction.OperationGuarded, _options.FilePath, 0, succeeded: false, SecretErrorCode.OperationGuarded);
+               result = new(SecretError.OperationGuarded(
                   $"Vault file '{_options.FilePath}' already exists. Unseal the existing vault instead of re-initializing, or pass overwriteExisting: true explicitly."));
             }
-
-            ClearSensitiveStateLocked();
-
-            _sealMode = SealModeShamir;
-            _generation = ResolveInitialGenerationBase();
-            _kdfIterations = 0;
-            _kdfSalt = new byte[SaltSizeBytes];
-            _unsealKek = PinnedSecretBuffer.CopyFrom(rootKey, attemptOsLock: true);
-            _vaultMasterKey = PinnedSecretBuffer.CreateRandom(AeadCipher.KeySizeBytes, attemptOsLock: true);
-            _isUnsealed = true;
-
-            var persistResult = PersistAtomicLocked();
-
-            if (persistResult.Failed)
+            else
             {
+               var previousGeneration = _generation;
                ClearSensitiveStateLocked();
 
-               foreach (var share in splitResult.Success!)
+               _sealMode = SealModeShamir;
+               _generation = ResolveInitialGenerationBase();
+               _kdfIterations = 0;
+               _kdfSalt = new byte[SaltSizeBytes];
+               _unsealKek = PinnedSecretBuffer.CopyFrom(rootKey, attemptOsLock: true);
+               _vaultMasterKey = PinnedSecretBuffer.CreateRandom(AeadCipher.KeySizeBytes, attemptOsLock: true);
+               _isUnsealed = true;
+
+               var persistResult = PersistAtomicLocked(out var persistAudit);
+
+               if (persistResult.Failed)
                {
-                  share.Dispose();
+                  ClearSensitiveStateLocked();
+                  _generation = previousGeneration;
+
+                  foreach (var share in splitResult.Success!)
+                  {
+                     share.Dispose();
+                  }
+
+                  pendingAudit = persistAudit;
+                  result = new(persistResult.Error);
                }
-
-               return new(persistResult.Error);
+               else
+               {
+                  pendingAudit = CreateAuditEvent(SecretAuditAction.VaultUnsealed, _options.FilePath, GetAuditGeneration(), succeeded: true);
+                  result = splitResult;
+               }
             }
-
-            EmitAudit(SecretAuditAction.VaultUnsealed, _options.FilePath, GetAuditGeneration(), succeeded: true);
-            return splitResult;
          }
+
+         RecordAuditIfPresent(pendingAudit);
+         return result;
       }
       finally
       {
@@ -317,7 +368,8 @@ public sealed class SealedFileVault : ISecretVault
    {
       ArgumentNullException.ThrowIfNull(share);
 
-      UnsealProgress completedProgress = default;
+      Result<UnsealProgress, SecretError> result;
+      SecretAuditEvent? pendingAudit = null;
       var unsealedNow = false;
 
       lock (_gate)
@@ -329,101 +381,122 @@ public sealed class SealedFileVault : ISecretVault
             return new(new UnsealProgress(0, 0, IsUnsealed: true));
          }
 
-         var lockoutError = CheckLockoutLocked();
+         var lockoutError = CheckLockoutLocked(out pendingAudit);
 
          if (lockoutError.Failed)
          {
-            return new(lockoutError.Error);
+            result = new(lockoutError.Error);
          }
-
-         var inspect = ShamirSecretSharing.InspectShare(share.AsSpan());
-
-         if (inspect.Failed)
+         else
          {
-            RecordFailedUnsealLocked();
-            EmitAudit(SecretAuditAction.UnsealFailed, _options.FilePath, 0, succeeded: false, inspect.Error.Code);
-            return new(inspect.Error);
-         }
+            var inspect = ShamirSecretSharing.InspectShare(share.AsSpan());
 
-         var info = inspect.Success;
-
-         if (info.SecretLength != AeadCipher.KeySizeBytes)
-         {
-            RecordFailedUnsealLocked();
-            EmitAudit(SecretAuditAction.UnsealFailed, _options.FilePath, 0, succeeded: false, SecretErrorCode.InvalidUnsealKey);
-            return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Shamir unseal share secret length must be 32 bytes."));
-         }
-
-         if (_stagedShamirShares.Count > 0)
-         {
-            var first = ShamirSecretSharing.InspectShare(_stagedShamirShares[0].AsSpan()).Success;
-
-            if (info.Threshold != first.Threshold || info.TotalShares != first.TotalShares)
+            if (inspect.Failed)
             {
                RecordFailedUnsealLocked();
-               EmitAudit(SecretAuditAction.UnsealFailed, _options.FilePath, 0, succeeded: false, SecretErrorCode.InvalidUnsealKey);
-               return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Submitted Shamir share does not match staged share threshold or total share count."));
+               pendingAudit = CreateAuditEvent(SecretAuditAction.UnsealFailed, _options.FilePath, 0, succeeded: false, inspect.Error.Code);
+               result = new(inspect.Error);
             }
-         }
-
-         for (var i = 0; i < _stagedShamirShares.Count; i++)
-         {
-            var existing = ShamirSecretSharing.InspectShare(_stagedShamirShares[i].AsSpan()).Success;
-
-            if (existing.Index == info.Index)
+            else
             {
-               return new(SecretError.InvalidArgument($"Shamir share index {info.Index.ToString(CultureInfo.InvariantCulture)} has already been submitted."));
+               var info = inspect.Success;
+
+               if (info.SecretLength != AeadCipher.KeySizeBytes)
+               {
+                  RecordFailedUnsealLocked();
+                  pendingAudit = CreateAuditEvent(SecretAuditAction.UnsealFailed, _options.FilePath, 0, succeeded: false, SecretErrorCode.InvalidUnsealKey);
+                  result = new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Shamir unseal share secret length must be 32 bytes."));
+               }
+               else if (_stagedShamirShares.Count > 0 && !ShamirSecretSharing.HaveMatchingCommitment(share.AsSpan(), _stagedShamirShares[0].AsSpan()))
+               {
+                  RecordFailedUnsealLocked();
+                  pendingAudit = CreateAuditEvent(SecretAuditAction.UnsealFailed, _options.FilePath, 0, succeeded: false, SecretErrorCode.InvalidUnsealKey);
+                  result = new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Submitted Shamir share does not match the staged share set commitment or parameters."));
+               }
+               else
+               {
+                  var duplicate = false;
+
+                  for (var i = 0; i < _stagedShamirShares.Count; i++)
+                  {
+                     var existing = ShamirSecretSharing.InspectShare(_stagedShamirShares[i].AsSpan()).Success;
+
+                     if (existing.Index == info.Index)
+                     {
+                        duplicate = true;
+                        break;
+                     }
+                  }
+
+                  if (duplicate)
+                  {
+                     result = new(SecretError.InvalidArgument($"Shamir share index {info.Index.ToString(CultureInfo.InvariantCulture)} has already been submitted."));
+                  }
+                  else
+                  {
+                     _stagedShamirShares.Add(SecretLease.CopyFrom(share.AsSpan()));
+
+                     if (_stagedShamirShares.Count < info.Threshold)
+                     {
+                        result = new(new UnsealProgress(_stagedShamirShares.Count, info.Threshold, IsUnsealed: false));
+                     }
+                     else
+                     {
+                        try
+                        {
+                           var combineResult = ShamirSecretSharing.Combine(_stagedShamirShares);
+
+                           if (combineResult.Failed)
+                           {
+                              RecordFailedUnsealLocked();
+                              pendingAudit = CreateAuditEvent(SecretAuditAction.UnsealFailed, _options.FilePath, 0, succeeded: false, combineResult.Error.Code);
+                              result = new(combineResult.Error);
+                           }
+                           else
+                           {
+                              using var reconstructedKey = combineResult.Success!;
+                              var readResult = ReadVaultFileBytesLocked();
+
+                              if (readResult.Failed)
+                              {
+                                 result = new(readResult.Error);
+                              }
+                              else
+                              {
+                                 var candidateKek = PinnedSecretBuffer.CopyFrom(reconstructedKey.AsSpan(), attemptOsLock: true);
+                                 var unsealResult = UnsealFromBytesWithKekLocked(readResult.Success!, candidateKek, expectedMode: SealModeShamir, out pendingAudit);
+
+                                 if (unsealResult.Failed)
+                                 {
+                                    result = new(unsealResult.Error);
+                                 }
+                                 else
+                                 {
+                                    unsealedNow = true;
+                                    result = new(new UnsealProgress(info.Threshold, info.Threshold, IsUnsealed: true));
+                                 }
+                              }
+                           }
+                        }
+                        finally
+                        {
+                           ClearStagedShamirSharesLocked();
+                        }
+                     }
+                  }
+               }
             }
-         }
-
-         _stagedShamirShares.Add(SecretLease.CopyFrom(share.AsSpan()));
-
-         if (_stagedShamirShares.Count < info.Threshold)
-         {
-            return new(new UnsealProgress(_stagedShamirShares.Count, info.Threshold, IsUnsealed: false));
-         }
-
-         try
-         {
-            var combineResult = ShamirSecretSharing.Combine(_stagedShamirShares);
-
-            if (combineResult.Failed)
-            {
-               RecordFailedUnsealLocked();
-               EmitAudit(SecretAuditAction.UnsealFailed, _options.FilePath, 0, succeeded: false, combineResult.Error.Code);
-               return new(combineResult.Error);
-            }
-
-            using var reconstructedKey = combineResult.Success!;
-            var readResult = ReadVaultFileBytesLocked();
-
-            if (readResult.Failed)
-            {
-               return new(readResult.Error);
-            }
-
-            var unsealResult = UnsealFromBytesLocked(readResult.Success!, passphrase: default, rawMasterKey: reconstructedKey.AsSpan(), expectedMode: SealModeShamir);
-
-            if (unsealResult.Failed)
-            {
-               return new(unsealResult.Error);
-            }
-
-            completedProgress = new UnsealProgress(info.Threshold, info.Threshold, IsUnsealed: true);
-            unsealedNow = true;
-         }
-         finally
-         {
-            ClearStagedShamirSharesLocked();
          }
       }
+
+      RecordAuditIfPresent(pendingAudit);
 
       if (unsealedNow)
       {
          _secrets.NotifyActiveSecrets();
       }
 
-      return new(completedProgress);
+      return result;
    }
 
    /// <summary>Clears and zeroes any partially submitted Shamir unseal shares.</summary>
@@ -443,8 +516,12 @@ public sealed class SealedFileVault : ISecretVault
          return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Passphrase must not be empty."));
       }
 
-      var unsealedNow = false;
-      VoidResult<SecretError> result;
+      var verifyAlreadyUnsealed = false;
+      byte[]? fileBytes = null;
+      byte[] saltCopy = [];
+      var iterations = 0;
+      VoidResult<SecretError>? earlyFailure = null;
+      SecretAuditEvent? phase1Audit = null;
 
       lock (_gate)
       {
@@ -452,33 +529,156 @@ public sealed class SealedFileVault : ISecretVault
 
          if (_isUnsealed)
          {
-            return new();
+            if (_sealMode != SealModePassphrase || _kdfSalt is null || _unsealKek is null)
+            {
+               phase1Audit = CreateAuditEvent(SecretAuditAction.UnsealFailed, _options.FilePath, GetAuditGeneration(), succeeded: false, SecretErrorCode.InvalidUnsealKey);
+               earlyFailure = new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Vault is already unsealed with a different credential mode."));
+            }
+            else
+            {
+               verifyAlreadyUnsealed = true;
+               saltCopy = _kdfSalt.ToArray();
+               iterations = _kdfIterations;
+            }
          }
-
-         var lockoutError = CheckLockoutLocked();
-
-         if (lockoutError.Failed)
+         else
          {
-            return lockoutError;
+            var lockoutError = CheckLockoutLocked(out phase1Audit);
+
+            if (lockoutError.Failed)
+            {
+               earlyFailure = lockoutError;
+            }
+            else
+            {
+               var readResult = ReadVaultFileBytesLocked();
+
+               if (readResult.Failed)
+               {
+                  earlyFailure = new(readResult.Error);
+               }
+               else
+               {
+                  fileBytes = readResult.Success!;
+                  var preflight = ValidatePassphraseHeaderLocked(fileBytes, out saltCopy, out iterations, out phase1Audit);
+
+                  if (preflight.Failed)
+                  {
+                     earlyFailure = preflight;
+                  }
+               }
+            }
          }
-
-         var readResult = ReadVaultFileBytesLocked();
-
-         if (readResult.Failed)
-         {
-            return new(readResult.Error);
-         }
-
-         result = UnsealFromBytesLocked(readResult.Success!, passphrase, rawMasterKey: default, expectedMode: SealModePassphrase);
-         unsealedNow = result.IsSuccess;
       }
+
+      if (earlyFailure.HasValue)
+      {
+         RecordAuditIfPresent(phase1Audit);
+         return earlyFailure.Value;
+      }
+
+      var candidateKek = PinnedSecretBuffer.Allocate(AeadCipher.KeySizeBytes, attemptOsLock: true);
+
+      try
+      {
+         KeyDerivation.DeriveKeyFromPassphrase(passphrase, saltCopy, iterations, candidateKek.AsMutableSpan());
+      }
+      catch
+      {
+         candidateKek.Dispose();
+         throw;
+      }
+
+      VoidResult<SecretError> finalResult;
+      SecretAuditEvent? finalAudit = null;
+      var unsealedNow = false;
+
+      lock (_gate)
+      {
+         ThrowIfDisposed();
+
+         if (_isUnsealed)
+         {
+            var matches = _sealMode == SealModePassphrase
+               && _unsealKek is not null
+               && _kdfSalt is not null
+               && _kdfIterations == iterations
+               && _kdfSalt.AsSpan().SequenceEqual(saltCopy)
+               && _unsealKek.FixedTimeEquals(candidateKek.AsSpan());
+
+            candidateKek.Dispose();
+
+            if (matches)
+            {
+               finalResult = new();
+            }
+            else
+            {
+               finalAudit = CreateAuditEvent(SecretAuditAction.UnsealFailed, _options.FilePath, GetAuditGeneration(), succeeded: false, SecretErrorCode.InvalidUnsealKey);
+               finalResult = new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Invalid vault unseal passphrase."));
+            }
+         }
+         else if (verifyAlreadyUnsealed || fileBytes is null)
+         {
+            candidateKek.Dispose();
+            var readResult = ReadVaultFileBytesLocked();
+
+            if (readResult.Failed)
+            {
+               finalResult = new(readResult.Error);
+            }
+            else
+            {
+               var revalidated = ValidatePassphraseHeaderLocked(readResult.Success!, out var currentSalt, out var currentIterations, out finalAudit);
+
+               if (revalidated.Failed)
+               {
+                  finalResult = revalidated;
+               }
+               else
+               {
+                  var retryKek = PinnedSecretBuffer.Allocate(AeadCipher.KeySizeBytes, attemptOsLock: true);
+
+                  try
+                  {
+                     KeyDerivation.DeriveKeyFromPassphrase(passphrase, currentSalt, currentIterations, retryKek.AsMutableSpan());
+                  }
+                  catch
+                  {
+                     retryKek.Dispose();
+                     throw;
+                  }
+
+                  finalResult = UnsealFromBytesWithKekLocked(readResult.Success!, retryKek, expectedMode: SealModePassphrase, out finalAudit);
+                  unsealedNow = finalResult.IsSuccess;
+               }
+            }
+         }
+         else
+         {
+            var lockoutError = CheckLockoutLocked(out finalAudit);
+
+            if (lockoutError.Failed)
+            {
+               candidateKek.Dispose();
+               finalResult = lockoutError;
+            }
+            else
+            {
+               finalResult = UnsealFromBytesWithKekLocked(fileBytes, candidateKek, expectedMode: SealModePassphrase, out finalAudit);
+               unsealedNow = finalResult.IsSuccess;
+            }
+         }
+      }
+
+      RecordAuditIfPresent(finalAudit);
 
       if (unsealedNow)
       {
          _secrets.NotifyActiveSecrets();
       }
 
-      return result;
+      return finalResult;
    }
 
    /// <summary>Unseals an existing master-key-protected vault file from disk and loads its secrets and key ring.</summary>
@@ -491,6 +691,7 @@ public sealed class SealedFileVault : ISecretVault
 
       var unsealedNow = false;
       VoidResult<SecretError> result;
+      SecretAuditEvent? pendingAudit = null;
 
       lock (_gate)
       {
@@ -498,26 +699,39 @@ public sealed class SealedFileVault : ISecretVault
 
          if (_isUnsealed)
          {
-            return new();
+            if (_sealMode == SealModeMasterKey && _unsealKek is not null && _unsealKek.FixedTimeEquals(masterKey))
+            {
+               return new();
+            }
+
+            pendingAudit = CreateAuditEvent(SecretAuditAction.UnsealFailed, _options.FilePath, GetAuditGeneration(), succeeded: false, SecretErrorCode.InvalidUnsealKey);
+            result = new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Invalid vault master key."));
          }
-
-         var lockoutError = CheckLockoutLocked();
-
-         if (lockoutError.Failed)
+         else
          {
-            return lockoutError;
+            var lockoutError = CheckLockoutLocked(out pendingAudit);
+
+            if (lockoutError.Failed)
+            {
+               result = lockoutError;
+            }
+            else
+            {
+               var readResult = ReadVaultFileBytesLocked();
+
+               if (readResult.Failed)
+               {
+                  return new(readResult.Error);
+               }
+
+               var candidateKek = PinnedSecretBuffer.CopyFrom(masterKey, attemptOsLock: true);
+               result = UnsealFromBytesWithKekLocked(readResult.Success!, candidateKek, expectedMode: SealModeMasterKey, out pendingAudit);
+               unsealedNow = result.IsSuccess;
+            }
          }
-
-         var readResult = ReadVaultFileBytesLocked();
-
-         if (readResult.Failed)
-         {
-            return new(readResult.Error);
-         }
-
-         result = UnsealFromBytesLocked(readResult.Success!, passphrase: default, rawMasterKey: masterKey, expectedMode: SealModeMasterKey);
-         unsealedNow = result.IsSuccess;
       }
+
+      RecordAuditIfPresent(pendingAudit);
 
       if (unsealedNow)
       {
@@ -535,12 +749,31 @@ public sealed class SealedFileVault : ISecretVault
          return new(SecretError.InvalidArgument("New passphrase must not be empty."));
       }
 
+      var newSalt = new byte[SaltSizeBytes];
+      RandomNumberGenerator.Fill(newSalt);
+
+      var newUnsealKek = PinnedSecretBuffer.Allocate(AeadCipher.KeySizeBytes, attemptOsLock: true);
+
+      try
+      {
+         KeyDerivation.DeriveKeyFromPassphrase(newPassphrase, newSalt, _options.PassphraseIterations, newUnsealKek.AsMutableSpan());
+      }
+      catch
+      {
+         newUnsealKek.Dispose();
+         throw;
+      }
+
+      VoidResult<SecretError> result;
+      SecretAuditEvent? pendingAudit = null;
+
       lock (_gate)
       {
          ThrowIfDisposed();
 
          if (!_isUnsealed || _vaultMasterKey is null)
          {
+            newUnsealKek.Dispose();
             return new(SecretError.VaultSealed());
          }
 
@@ -549,27 +782,12 @@ public sealed class SealedFileVault : ISecretVault
          var previousSalt = _kdfSalt;
          var previousUnsealKek = _unsealKek;
 
-         var newSalt = new byte[SaltSizeBytes];
-         RandomNumberGenerator.Fill(newSalt);
-
-         var newUnsealKek = PinnedSecretBuffer.Allocate(AeadCipher.KeySizeBytes, attemptOsLock: true);
-
-         try
-         {
-            KeyDerivation.DeriveKeyFromPassphrase(newPassphrase, newSalt, _options.PassphraseIterations, newUnsealKek.AsMutableSpan());
-         }
-         catch
-         {
-            newUnsealKek.Dispose();
-            throw;
-         }
-
          _sealMode = SealModePassphrase;
          _kdfIterations = _options.PassphraseIterations;
          _kdfSalt = newSalt;
          _unsealKek = newUnsealKek;
 
-         var persistResult = PersistAtomicLocked();
+         var persistResult = PersistAtomicLocked(out var persistAudit);
 
          if (persistResult.Failed)
          {
@@ -578,24 +796,33 @@ public sealed class SealedFileVault : ISecretVault
             _kdfSalt = previousSalt;
             _unsealKek = previousUnsealKek;
             newUnsealKek.Dispose();
-            return persistResult;
+            pendingAudit = persistAudit;
+            result = persistResult;
          }
-
-         previousUnsealKek?.Dispose();
-
-         if (previousSalt is not null)
+         else
          {
-            CryptographicOperations.ZeroMemory(previousSalt);
-         }
+            previousUnsealKek?.Dispose();
 
-         EmitAudit(SecretAuditAction.VaultMasterKeyRotated, _options.FilePath, GetAuditGeneration(), succeeded: true);
-         return new();
+            if (previousSalt is not null)
+            {
+               CryptographicOperations.ZeroMemory(previousSalt);
+            }
+
+            pendingAudit = CreateAuditEvent(SecretAuditAction.VaultMasterKeyRotated, _options.FilePath, GetAuditGeneration(), succeeded: true);
+            result = new();
+         }
       }
+
+      RecordAuditIfPresent(pendingAudit);
+      return result;
    }
 
    /// <summary>Generates a fresh 256-bit internal Vault Master Key (VMK) and re-encrypts the entire vault file atomically.</summary>
    public VoidResult<SecretError> RotateVaultMasterKey()
    {
+      VoidResult<SecretError> result;
+      SecretAuditEvent? pendingAudit = null;
+
       lock (_gate)
       {
          ThrowIfDisposed();
@@ -610,19 +837,25 @@ public sealed class SealedFileVault : ISecretVault
 
          _vaultMasterKey = freshVmk;
 
-         var persistResult = PersistAtomicLocked();
+         var persistResult = PersistAtomicLocked(out var persistAudit);
 
          if (persistResult.Failed)
          {
             _vaultMasterKey = previousVmk;
             freshVmk.Dispose();
-            return persistResult;
+            pendingAudit = persistAudit;
+            result = persistResult;
          }
-
-         previousVmk.Dispose();
-         EmitAudit(SecretAuditAction.VaultMasterKeyRotated, _options.FilePath, GetAuditGeneration(), succeeded: true);
-         return new();
+         else
+         {
+            previousVmk.Dispose();
+            pendingAudit = CreateAuditEvent(SecretAuditAction.VaultMasterKeyRotated, _options.FilePath, GetAuditGeneration(), succeeded: true);
+            result = new();
+         }
       }
+
+      RecordAuditIfPresent(pendingAudit);
+      return result;
    }
 
    /// <summary>
@@ -663,18 +896,26 @@ public sealed class SealedFileVault : ISecretVault
    {
       ct.ThrowIfCancellationRequested();
 
+      Result<SecretEntry, SecretError> result;
+      SecretAuditEvent? pendingAudit;
+
       lock (_gate)
       {
          ThrowIfDisposed();
 
          if (!_isUnsealed)
          {
-            EmitAudit(SecretAuditAction.AccessDenied, name, version ?? 0, succeeded: false, SecretErrorCode.VaultSealed);
-            return ValueTask.FromResult<Result<SecretEntry, SecretError>>(new(SecretError.VaultSealed()));
+            pendingAudit = CreateAuditEvent(SecretAuditAction.AccessDenied, name, version ?? 0, succeeded: false, SecretErrorCode.VaultSealed);
+            result = new(SecretError.VaultSealed());
          }
-
-         return ValueTask.FromResult(_secrets.Get(name, version));
+         else
+         {
+            result = _secrets.GetDeferredAudit(name, version, includeExpired: false, out pendingAudit);
+         }
       }
+
+      RecordAuditIfPresent(pendingAudit);
+      return ValueTask.FromResult(result);
    }
 
    /// <inheritdoc />
@@ -685,18 +926,26 @@ public sealed class SealedFileVault : ISecretVault
    {
       ct.ThrowIfCancellationRequested();
 
+      Result<SecretEntry, SecretError> result;
+      SecretAuditEvent? pendingAudit;
+
       lock (_gate)
       {
          ThrowIfDisposed();
 
          if (!_isUnsealed)
          {
-            EmitAudit(SecretAuditAction.AccessDenied, name, version, succeeded: false, SecretErrorCode.VaultSealed);
-            return ValueTask.FromResult<Result<SecretEntry, SecretError>>(new(SecretError.VaultSealed()));
+            pendingAudit = CreateAuditEvent(SecretAuditAction.AccessDenied, name, version, succeeded: false, SecretErrorCode.VaultSealed);
+            result = new(SecretError.VaultSealed());
          }
-
-         return ValueTask.FromResult(_secrets.Get(name, version, includeExpired: true));
+         else
+         {
+            result = _secrets.GetDeferredAudit(name, version, includeExpired: true, out pendingAudit);
+         }
       }
+
+      RecordAuditIfPresent(pendingAudit);
+      return ValueTask.FromResult(result);
    }
 
    /// <inheritdoc />
@@ -708,8 +957,10 @@ public sealed class SealedFileVault : ISecretVault
    {
       ct.ThrowIfCancellationRequested();
 
-      Result<SecretMetadata, SecretError> setResult;
-      SecretChangeEvent? pendingEvent;
+      Result<SecretMetadata, SecretError> result;
+      SecretChangeEvent? pendingEvent = null;
+      SecretAuditEvent? pendingAudit = null;
+      var committed = false;
 
       lock (_gate)
       {
@@ -717,33 +968,46 @@ public sealed class SealedFileVault : ISecretVault
 
          if (!_isUnsealed)
          {
-            EmitAudit(SecretAuditAction.AccessDenied, name, 0, succeeded: false, SecretErrorCode.VaultSealed);
-            return ValueTask.FromResult<Result<SecretMetadata, SecretError>>(new(SecretError.VaultSealed()));
+            pendingAudit = CreateAuditEvent(SecretAuditAction.AccessDenied, name, 0, succeeded: false, SecretErrorCode.VaultSealed);
+            result = new(SecretError.VaultSealed());
          }
-
-         using var rollback = _secrets.ExportBinarySnapshot();
-         setResult = _secrets.SetDeferred(name, value.Span, options, out pendingEvent);
-
-         if (setResult.Failed)
+         else
          {
-            return ValueTask.FromResult(setResult);
-         }
+            using var rollback = _secrets.ExportBinarySnapshot();
+            result = _secrets.SetDeferred(name, value.Span, options, out pendingEvent, out pendingAudit);
 
-         var persistResult = PersistAtomicLocked();
+            if (result.IsSuccess)
+            {
+               var persistResult = PersistAtomicLocked(out var persistAudit);
 
-         if (persistResult.Failed)
-         {
-            _secrets.RestoreBinarySnapshot(rollback.AsSpan());
-            return ValueTask.FromResult<Result<SecretMetadata, SecretError>>(new(persistResult.Error));
+               if (persistResult.Failed)
+               {
+                  _secrets.RestoreBinarySnapshot(rollback.AsSpan());
+                  pendingEvent = null;
+                  pendingAudit = persistAudit;
+                  result = new(persistResult.Error);
+               }
+               else
+               {
+                  committed = true;
+               }
+            }
          }
       }
+
+      if (committed)
+      {
+         SecretMetrics.RecordVaultWrite(succeeded: true);
+      }
+
+      RecordAuditIfPresent(pendingAudit);
 
       if (pendingEvent.HasValue)
       {
          _secrets.NotifyDeferred(pendingEvent.Value);
       }
 
-      return ValueTask.FromResult(setResult);
+      return ValueTask.FromResult(result);
    }
 
    /// <inheritdoc />
@@ -753,7 +1017,9 @@ public sealed class SealedFileVault : ISecretVault
    {
       ct.ThrowIfCancellationRequested();
 
-      SecretChangeEvent? pendingEvent;
+      VoidResult<SecretError> result;
+      SecretChangeEvent? pendingEvent = null;
+      SecretAuditEvent? pendingAudit = null;
 
       lock (_gate)
       {
@@ -761,33 +1027,37 @@ public sealed class SealedFileVault : ISecretVault
 
          if (!_isUnsealed)
          {
-            EmitAudit(SecretAuditAction.AccessDenied, name, 0, succeeded: false, SecretErrorCode.VaultSealed);
-            return ValueTask.FromResult<VoidResult<SecretError>>(new(SecretError.VaultSealed()));
+            pendingAudit = CreateAuditEvent(SecretAuditAction.AccessDenied, name, 0, succeeded: false, SecretErrorCode.VaultSealed);
+            result = new(SecretError.VaultSealed());
          }
-
-         using var rollback = _secrets.ExportBinarySnapshot();
-         var delResult = _secrets.DeleteDeferred(name, out pendingEvent);
-
-         if (delResult.Failed)
+         else
          {
-            return ValueTask.FromResult(delResult);
-         }
+            using var rollback = _secrets.ExportBinarySnapshot();
+            result = _secrets.DeleteDeferred(name, out pendingEvent, out pendingAudit);
 
-         var persistResult = PersistAtomicLocked();
+            if (result.IsSuccess)
+            {
+               var persistResult = PersistAtomicLocked(out var persistAudit);
 
-         if (persistResult.Failed)
-         {
-            _secrets.RestoreBinarySnapshot(rollback.AsSpan());
-            return ValueTask.FromResult(persistResult);
+               if (persistResult.Failed)
+               {
+                  _secrets.RestoreBinarySnapshot(rollback.AsSpan());
+                  pendingEvent = null;
+                  pendingAudit = persistAudit;
+                  result = persistResult;
+               }
+            }
          }
       }
+
+      RecordAuditIfPresent(pendingAudit);
 
       if (pendingEvent.HasValue)
       {
          _secrets.NotifyDeferred(pendingEvent.Value);
       }
 
-      return ValueTask.FromResult<VoidResult<SecretError>>(new());
+      return ValueTask.FromResult(result);
    }
 
    /// <inheritdoc />
@@ -797,7 +1067,9 @@ public sealed class SealedFileVault : ISecretVault
    {
       ct.ThrowIfCancellationRequested();
 
-      SecretChangeEvent? pendingEvent;
+      VoidResult<SecretError> result;
+      SecretChangeEvent? pendingEvent = null;
+      SecretAuditEvent? pendingAudit = null;
 
       lock (_gate)
       {
@@ -805,33 +1077,37 @@ public sealed class SealedFileVault : ISecretVault
 
          if (!_isUnsealed)
          {
-            EmitAudit(SecretAuditAction.AccessDenied, name, 0, succeeded: false, SecretErrorCode.VaultSealed);
-            return ValueTask.FromResult<VoidResult<SecretError>>(new(SecretError.VaultSealed()));
+            pendingAudit = CreateAuditEvent(SecretAuditAction.AccessDenied, name, 0, succeeded: false, SecretErrorCode.VaultSealed);
+            result = new(SecretError.VaultSealed());
          }
-
-         using var rollback = _secrets.ExportBinarySnapshot();
-         var result = _secrets.UndeleteDeferred(name, out pendingEvent);
-
-         if (result.Failed)
+         else
          {
-            return ValueTask.FromResult(result);
-         }
+            using var rollback = _secrets.ExportBinarySnapshot();
+            result = _secrets.UndeleteDeferred(name, out pendingEvent, out pendingAudit);
 
-         var persistResult = PersistAtomicLocked();
+            if (result.IsSuccess)
+            {
+               var persistResult = PersistAtomicLocked(out var persistAudit);
 
-         if (persistResult.Failed)
-         {
-            _secrets.RestoreBinarySnapshot(rollback.AsSpan());
-            return ValueTask.FromResult(persistResult);
+               if (persistResult.Failed)
+               {
+                  _secrets.RestoreBinarySnapshot(rollback.AsSpan());
+                  pendingEvent = null;
+                  pendingAudit = persistAudit;
+                  result = persistResult;
+               }
+            }
          }
       }
+
+      RecordAuditIfPresent(pendingAudit);
 
       if (pendingEvent.HasValue)
       {
          _secrets.NotifyDeferred(pendingEvent.Value);
       }
 
-      return ValueTask.FromResult<VoidResult<SecretError>>(new());
+      return ValueTask.FromResult(result);
    }
 
    /// <inheritdoc />
@@ -842,7 +1118,9 @@ public sealed class SealedFileVault : ISecretVault
    {
       ct.ThrowIfCancellationRequested();
 
-      SecretChangeEvent? pendingEvent;
+      VoidResult<SecretError> result;
+      SecretChangeEvent? pendingEvent = null;
+      SecretAuditEvent? pendingAudit = null;
 
       lock (_gate)
       {
@@ -850,33 +1128,37 @@ public sealed class SealedFileVault : ISecretVault
 
          if (!_isUnsealed)
          {
-            EmitAudit(SecretAuditAction.AccessDenied, name, version ?? 0, succeeded: false, SecretErrorCode.VaultSealed);
-            return ValueTask.FromResult<VoidResult<SecretError>>(new(SecretError.VaultSealed()));
+            pendingAudit = CreateAuditEvent(SecretAuditAction.AccessDenied, name, version ?? 0, succeeded: false, SecretErrorCode.VaultSealed);
+            result = new(SecretError.VaultSealed());
          }
-
-         using var rollback = _secrets.ExportBinarySnapshot();
-         var result = _secrets.DestroyDeferred(name, version, out pendingEvent);
-
-         if (result.Failed)
+         else
          {
-            return ValueTask.FromResult(result);
-         }
+            using var rollback = _secrets.ExportBinarySnapshot();
+            result = _secrets.DestroyDeferred(name, version, out pendingEvent, out pendingAudit);
 
-         var persistResult = PersistAtomicLocked();
+            if (result.IsSuccess)
+            {
+               var persistResult = PersistAtomicLocked(out var persistAudit);
 
-         if (persistResult.Failed)
-         {
-            _secrets.RestoreBinarySnapshot(rollback.AsSpan());
-            return ValueTask.FromResult(persistResult);
+               if (persistResult.Failed)
+               {
+                  _secrets.RestoreBinarySnapshot(rollback.AsSpan());
+                  pendingEvent = null;
+                  pendingAudit = persistAudit;
+                  result = persistResult;
+               }
+            }
          }
       }
+
+      RecordAuditIfPresent(pendingAudit);
 
       if (pendingEvent.HasValue)
       {
          _secrets.NotifyDeferred(pendingEvent.Value);
       }
 
-      return ValueTask.FromResult<VoidResult<SecretError>>(new());
+      return ValueTask.FromResult(result);
    }
 
    /// <inheritdoc />
@@ -886,18 +1168,26 @@ public sealed class SealedFileVault : ISecretVault
    {
       ct.ThrowIfCancellationRequested();
 
+      Result<SecretMetadata, SecretError> result;
+      SecretAuditEvent? pendingAudit = null;
+
       lock (_gate)
       {
          ThrowIfDisposed();
 
          if (!_isUnsealed)
          {
-            EmitAudit(SecretAuditAction.AccessDenied, name, 0, succeeded: false, SecretErrorCode.VaultSealed);
-            return ValueTask.FromResult<Result<SecretMetadata, SecretError>>(new(SecretError.VaultSealed()));
+            pendingAudit = CreateAuditEvent(SecretAuditAction.AccessDenied, name, 0, succeeded: false, SecretErrorCode.VaultSealed);
+            result = new(SecretError.VaultSealed());
          }
-
-         return ValueTask.FromResult(_secrets.GetMetadata(name));
+         else
+         {
+            result = _secrets.GetMetadata(name);
+         }
       }
+
+      RecordAuditIfPresent(pendingAudit);
+      return ValueTask.FromResult(result);
    }
 
    /// <inheritdoc />
@@ -907,18 +1197,26 @@ public sealed class SealedFileVault : ISecretVault
    {
       ct.ThrowIfCancellationRequested();
 
+      Result<IReadOnlyList<SecretMetadata>, SecretError> result;
+      SecretAuditEvent? pendingAudit = null;
+
       lock (_gate)
       {
          ThrowIfDisposed();
 
          if (!_isUnsealed)
          {
-            EmitAudit(SecretAuditAction.AccessDenied, name, 0, succeeded: false, SecretErrorCode.VaultSealed);
-            return ValueTask.FromResult<Result<IReadOnlyList<SecretMetadata>, SecretError>>(new(SecretError.VaultSealed()));
+            pendingAudit = CreateAuditEvent(SecretAuditAction.AccessDenied, name, 0, succeeded: false, SecretErrorCode.VaultSealed);
+            result = new(SecretError.VaultSealed());
          }
-
-         return ValueTask.FromResult(_secrets.GetVersions(name));
+         else
+         {
+            result = _secrets.GetVersions(name);
+         }
       }
+
+      RecordAuditIfPresent(pendingAudit);
+      return ValueTask.FromResult(result);
    }
 
    /// <inheritdoc />
@@ -928,18 +1226,26 @@ public sealed class SealedFileVault : ISecretVault
    {
       ct.ThrowIfCancellationRequested();
 
+      Result<IReadOnlyList<string>, SecretError> result;
+      SecretAuditEvent? pendingAudit = null;
+
       lock (_gate)
       {
          ThrowIfDisposed();
 
          if (!_isUnsealed)
          {
-            EmitAudit(SecretAuditAction.AccessDenied, prefix ?? "*", 0, succeeded: false, SecretErrorCode.VaultSealed);
-            return ValueTask.FromResult<Result<IReadOnlyList<string>, SecretError>>(new(SecretError.VaultSealed()));
+            pendingAudit = CreateAuditEvent(SecretAuditAction.AccessDenied, prefix ?? "*", 0, succeeded: false, SecretErrorCode.VaultSealed);
+            result = new(SecretError.VaultSealed());
          }
-
-         return ValueTask.FromResult<Result<IReadOnlyList<string>, SecretError>>(new(_secrets.ListNames(prefix)));
+         else
+         {
+            result = new(_secrets.ListNames(prefix));
+         }
       }
+
+      RecordAuditIfPresent(pendingAudit);
+      return ValueTask.FromResult(result);
    }
 
    /// <inheritdoc />
@@ -970,34 +1276,39 @@ public sealed class SealedFileVault : ISecretVault
       KeyPurpose purpose,
       TimeSpan? lifetime)
    {
+      Result<KeyVersionInfo, SecretError> result;
+      SecretAuditEvent? pendingAudit = null;
+
       lock (_gate)
       {
          ThrowIfDisposed();
 
          if (!_isUnsealed)
          {
-            EmitAudit(SecretAuditAction.AccessDenied, keyName, 0, succeeded: false, SecretErrorCode.VaultSealed);
-            return new(SecretError.VaultSealed());
+            pendingAudit = CreateAuditEvent(SecretAuditAction.AccessDenied, keyName, 0, succeeded: false, SecretErrorCode.VaultSealed);
+            result = new(SecretError.VaultSealed());
          }
-
-         using var rollback = _keyRing.ExportBinarySnapshot();
-         var result = _keyRing.CreateKey(keyName, algorithm, purpose, lifetime);
-
-         if (result.Failed)
+         else
          {
-            return result;
+            using var rollback = _keyRing.ExportBinarySnapshot();
+            result = _keyRing.CreateKeyDeferred(keyName, algorithm, purpose, lifetime, out pendingAudit);
+
+            if (result.IsSuccess)
+            {
+               var persist = PersistAtomicLocked(out var persistAudit);
+
+               if (persist.Failed)
+               {
+                  _keyRing.RestoreBinarySnapshot(rollback.AsSpan());
+                  pendingAudit = persistAudit;
+                  result = new(persist.Error);
+               }
+            }
          }
-
-         var persist = PersistAtomicLocked();
-
-         if (persist.Failed)
-         {
-            _keyRing.RestoreBinarySnapshot(rollback.AsSpan());
-            return new(persist.Error);
-         }
-
-         return result;
       }
+
+      RecordAuditIfPresent(pendingAudit);
+      return result;
    }
 
    internal Result<KeyVersionInfo, SecretError> RotateKeyInternal(
@@ -1005,66 +1316,86 @@ public sealed class SealedFileVault : ISecretVault
       CipherAlgorithm? newAlgorithm,
       TimeSpan? lifetime)
    {
+      Result<KeyVersionInfo, SecretError> result;
+      SecretAuditEvent? pendingAudit = null;
+      var committed = false;
+
       lock (_gate)
       {
          ThrowIfDisposed();
 
          if (!_isUnsealed)
          {
-            EmitAudit(SecretAuditAction.AccessDenied, keyName, 0, succeeded: false, SecretErrorCode.VaultSealed);
-            return new(SecretError.VaultSealed());
+            pendingAudit = CreateAuditEvent(SecretAuditAction.AccessDenied, keyName, 0, succeeded: false, SecretErrorCode.VaultSealed);
+            result = new(SecretError.VaultSealed());
          }
-
-         using var rollback = _keyRing.ExportBinarySnapshot();
-         var result = _keyRing.RotateKey(keyName, newAlgorithm, lifetime);
-
-         if (result.Failed)
+         else
          {
-            return result;
+            using var rollback = _keyRing.ExportBinarySnapshot();
+            result = _keyRing.RotateKeyDeferred(keyName, newAlgorithm, lifetime, deferSuccessSideEffects: true, out pendingAudit);
+
+            if (result.IsSuccess)
+            {
+               var persist = PersistAtomicLocked(out var persistAudit);
+
+               if (persist.Failed)
+               {
+                  _keyRing.RestoreBinarySnapshot(rollback.AsSpan());
+                  pendingAudit = persistAudit;
+                  result = new(persist.Error);
+               }
+               else
+               {
+                  committed = true;
+               }
+            }
          }
-
-         var persist = PersistAtomicLocked();
-
-         if (persist.Failed)
-         {
-            _keyRing.RestoreBinarySnapshot(rollback.AsSpan());
-            return new(persist.Error);
-         }
-
-         return result;
       }
+
+      if (committed)
+      {
+         SecretMetrics.RecordKeyRotation(keyName);
+      }
+
+      RecordAuditIfPresent(pendingAudit);
+      return result;
    }
 
    internal VoidResult<SecretError> RevokeKeyInternal(string keyName, uint version, bool allowRevokeActive)
    {
+      VoidResult<SecretError> result;
+      SecretAuditEvent? pendingAudit = null;
+
       lock (_gate)
       {
          ThrowIfDisposed();
 
          if (!_isUnsealed)
          {
-            EmitAudit(SecretAuditAction.AccessDenied, keyName, version, succeeded: false, SecretErrorCode.VaultSealed);
-            return new(SecretError.VaultSealed());
+            pendingAudit = CreateAuditEvent(SecretAuditAction.AccessDenied, keyName, version, succeeded: false, SecretErrorCode.VaultSealed);
+            result = new(SecretError.VaultSealed());
          }
-
-         using var rollback = _keyRing.ExportBinarySnapshot();
-         var result = _keyRing.RevokeKey(keyName, version, allowRevokeActive);
-
-         if (result.Failed)
+         else
          {
-            return result;
+            using var rollback = _keyRing.ExportBinarySnapshot();
+            result = _keyRing.RevokeKeyDeferred(keyName, version, allowRevokeActive, out pendingAudit);
+
+            if (result.IsSuccess)
+            {
+               var persist = PersistAtomicLocked(out var persistAudit);
+
+               if (persist.Failed)
+               {
+                  _keyRing.RestoreBinarySnapshot(rollback.AsSpan());
+                  pendingAudit = persistAudit;
+                  result = persist;
+               }
+            }
          }
-
-         var persist = PersistAtomicLocked();
-
-         if (persist.Failed)
-         {
-            _keyRing.RestoreBinarySnapshot(rollback.AsSpan());
-            return persist;
-         }
-
-         return new();
       }
+
+      RecordAuditIfPresent(pendingAudit);
+      return result;
    }
 
    internal Result<KeyVersionInfo, SecretError> ExportPrimaryKeyInternal(
@@ -1072,18 +1403,26 @@ public sealed class SealedFileVault : ISecretVault
       KeyPurpose expectedPurpose,
       Span<byte> destination)
    {
+      Result<KeyVersionInfo, SecretError> result;
+      SecretAuditEvent? pendingAudit;
+
       lock (_gate)
       {
          ThrowIfDisposed();
 
          if (!_isUnsealed)
          {
-            EmitAudit(SecretAuditAction.AccessDenied, keyName, 0, succeeded: false, SecretErrorCode.VaultSealed);
-            return new(SecretError.VaultSealed());
+            pendingAudit = CreateAuditEvent(SecretAuditAction.AccessDenied, keyName, 0, succeeded: false, SecretErrorCode.VaultSealed);
+            result = new(SecretError.VaultSealed());
          }
-
-         return _keyRing.ExportPrimaryKey(keyName, expectedPurpose, destination);
+         else
+         {
+            result = _keyRing.ExportPrimaryKeyDeferredAudit(keyName, expectedPurpose, destination, out pendingAudit);
+         }
       }
+
+      RecordAuditIfPresent(pendingAudit);
+      return result;
    }
 
    internal Result<KeyVersionInfo, SecretError> ExportKeyVersionInternal(
@@ -1092,34 +1431,50 @@ public sealed class SealedFileVault : ISecretVault
       KeyPurpose expectedPurpose,
       Span<byte> destination)
    {
+      Result<KeyVersionInfo, SecretError> result;
+      SecretAuditEvent? pendingAudit;
+
       lock (_gate)
       {
          ThrowIfDisposed();
 
          if (!_isUnsealed)
          {
-            EmitAudit(SecretAuditAction.AccessDenied, keyName.ToString(), version, succeeded: false, SecretErrorCode.VaultSealed);
-            return new(SecretError.VaultSealed());
+            pendingAudit = CreateAuditEvent(SecretAuditAction.AccessDenied, keyName.ToString(), version, succeeded: false, SecretErrorCode.VaultSealed);
+            result = new(SecretError.VaultSealed());
          }
-
-         return _keyRing.ExportKeyVersion(keyName, version, expectedPurpose, destination);
+         else
+         {
+            result = _keyRing.ExportKeyVersionDeferredAudit(keyName, version, expectedPurpose, destination, out pendingAudit);
+         }
       }
+
+      RecordAuditIfPresent(pendingAudit);
+      return result;
    }
 
    internal Result<KeyVersionInfo, SecretError> GetPrimaryKeyInfoInternal(string keyName)
    {
+      Result<KeyVersionInfo, SecretError> result;
+      SecretAuditEvent? pendingAudit = null;
+
       lock (_gate)
       {
          ThrowIfDisposed();
 
          if (!_isUnsealed)
          {
-            EmitAudit(SecretAuditAction.AccessDenied, keyName, 0, succeeded: false, SecretErrorCode.VaultSealed);
-            return new(SecretError.VaultSealed());
+            pendingAudit = CreateAuditEvent(SecretAuditAction.AccessDenied, keyName, 0, succeeded: false, SecretErrorCode.VaultSealed);
+            result = new(SecretError.VaultSealed());
          }
-
-         return _keyRing.GetPrimaryKeyInfo(keyName);
+         else
+         {
+            result = _keyRing.GetPrimaryKeyInfo(keyName);
+         }
       }
+
+      RecordAuditIfPresent(pendingAudit);
+      return result;
    }
 
    internal IReadOnlyList<KeyVersionInfo> ListKeysInternal()
@@ -1176,12 +1531,16 @@ public sealed class SealedFileVault : ISecretVault
       }
    }
 
-   private VoidResult<SecretError> UnsealFromBytesLocked(
+   private VoidResult<SecretError> ValidatePassphraseHeaderLocked(
       ReadOnlySpan<byte> fileBytes,
-      ReadOnlySpan<char> passphrase,
-      ReadOnlySpan<byte> rawMasterKey,
-      byte expectedMode)
+      out byte[] saltCopy,
+      out int iterations,
+      out SecretAuditEvent? pendingAudit)
    {
+      saltCopy = [];
+      iterations = 0;
+      pendingAudit = null;
+
       if (fileBytes.Length < HeaderSizeBytes)
       {
          return new(SecretError.CorruptedData("Vault file is truncated."));
@@ -1213,13 +1572,9 @@ public sealed class SealedFileVault : ISecretVault
 
       var sealMode = reader.ReadByte();
       var fileGeneration = reader.ReadBigEndian<ulong>();
-      var iterations = reader.ReadBigEndian<int>();
+      var headerIterations = reader.ReadBigEndian<int>();
       var salt = reader.ReadBytes(SaltSizeBytes);
-      var vmkNonce = reader.ReadBytes(AeadCipher.NonceSizeBytes);
-      var wrappedVmk = reader.ReadBytes(AeadCipher.KeySizeBytes);
-      var vmkTag = reader.ReadBytes(AeadCipher.TagSizeBytes);
-      var payloadNonce = reader.ReadBytes(AeadCipher.NonceSizeBytes);
-      var payloadTag = reader.ReadBytes(AeadCipher.TagSizeBytes);
+      _ = reader.ReadBytes(AeadCipher.NonceSizeBytes + AeadCipher.KeySizeBytes + AeadCipher.TagSizeBytes + AeadCipher.NonceSizeBytes + AeadCipher.TagSizeBytes);
       var ciphertextLength = reader.ReadBigEndian<int>();
 
       if (ciphertextLength < 8 || reader.BytesRemaining != ciphertextLength)
@@ -1227,7 +1582,7 @@ public sealed class SealedFileVault : ISecretVault
          return new(SecretError.CorruptedData("Vault file ciphertext length mismatch."));
       }
 
-      if (sealMode == SealModePassphrase && (iterations < MinPassphraseIterations || iterations > MaxPassphraseIterations))
+      if (sealMode == SealModePassphrase && (headerIterations < MinPassphraseIterations || headerIterations > _maxAcceptedPassphraseIterations))
       {
          return new(SecretError.CorruptedData("Vault file passphrase iteration count is out of allowed bounds."));
       }
@@ -1237,34 +1592,107 @@ public sealed class SealedFileVault : ISecretVault
       if (fileGeneration < requiredGeneration)
       {
          SecretMetrics.RecordAuthFailure("vault_rollback");
-         EmitAudit(SecretAuditAction.UnsealFailed, _options.FilePath, 0, succeeded: false, SecretErrorCode.RollbackDetected);
+         pendingAudit = CreateAuditEvent(SecretAuditAction.UnsealFailed, _options.FilePath, 0, succeeded: false, SecretErrorCode.RollbackDetected);
          return new(SecretError.Create(
             SecretErrorCode.RollbackDetected,
             $"Vault file generation {fileGeneration.ToString(CultureInfo.InvariantCulture)} is older than minimum expected generation {requiredGeneration.ToString(CultureInfo.InvariantCulture)}."));
       }
 
-      if (sealMode != expectedMode)
+      if (sealMode != SealModePassphrase)
       {
          RecordFailedUnsealLocked();
          SecretMetrics.RecordAuthFailure("vault_seal_mode");
-         EmitAudit(SecretAuditAction.UnsealFailed, _options.FilePath, 0, succeeded: false, SecretErrorCode.InvalidUnsealKey);
+         pendingAudit = CreateAuditEvent(SecretAuditAction.UnsealFailed, _options.FilePath, 0, succeeded: false, SecretErrorCode.InvalidUnsealKey);
          return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Vault file was sealed using a different credential mode."));
       }
 
-      var candidateKek = PinnedSecretBuffer.Allocate(AeadCipher.KeySizeBytes, attemptOsLock: true);
-      var candidateVmk = PinnedSecretBuffer.Allocate(AeadCipher.KeySizeBytes, attemptOsLock: true);
+      saltCopy = salt.ToArray();
+      iterations = headerIterations;
+      return new();
+   }
+
+   private VoidResult<SecretError> UnsealFromBytesWithKekLocked(
+      ReadOnlySpan<byte> fileBytes,
+      PinnedSecretBuffer candidateKek,
+      byte expectedMode,
+      out SecretAuditEvent? pendingAudit)
+   {
+      pendingAudit = null;
       var committed = false;
+      PinnedSecretBuffer? candidateVmk = null;
 
       try
       {
-         if (expectedMode == SealModePassphrase)
+         if (fileBytes.Length < HeaderSizeBytes)
          {
-            KeyDerivation.DeriveKeyFromPassphrase(passphrase, salt, iterations, candidateKek.AsMutableSpan());
+            return new(SecretError.CorruptedData("Vault file is truncated."));
          }
-         else
+
+         var reader = new ByteReader(fileBytes);
+         var magic = reader.ReadBigEndian<uint>();
+
+         if (magic != VaultMagic)
          {
-            rawMasterKey.CopyTo(candidateKek.AsMutableSpan());
+            return new(SecretError.CorruptedData("Invalid vault file magic header."));
          }
+
+         var formatVersion = reader.ReadByte();
+
+         if (formatVersion != VaultFormatVersion)
+         {
+            return new(SecretError.Create(
+               SecretErrorCode.UnsupportedVersion,
+               $"Unsupported vault file version {formatVersion.ToString(CultureInfo.InvariantCulture)}."));
+         }
+
+         var algorithm = (CipherAlgorithm)reader.ReadByte();
+
+         if (!algorithm.IsFastDefined())
+         {
+            return new(SecretError.Create(SecretErrorCode.UnsupportedAlgorithm, "Unsupported cipher algorithm in vault file header."));
+         }
+
+         var sealMode = reader.ReadByte();
+         var fileGeneration = reader.ReadBigEndian<ulong>();
+         var iterations = reader.ReadBigEndian<int>();
+         var salt = reader.ReadBytes(SaltSizeBytes);
+         var vmkNonce = reader.ReadBytes(AeadCipher.NonceSizeBytes);
+         var wrappedVmk = reader.ReadBytes(AeadCipher.KeySizeBytes);
+         var vmkTag = reader.ReadBytes(AeadCipher.TagSizeBytes);
+         var payloadNonce = reader.ReadBytes(AeadCipher.NonceSizeBytes);
+         var payloadTag = reader.ReadBytes(AeadCipher.TagSizeBytes);
+         var ciphertextLength = reader.ReadBigEndian<int>();
+
+         if (ciphertextLength < 8 || reader.BytesRemaining != ciphertextLength)
+         {
+            return new(SecretError.CorruptedData("Vault file ciphertext length mismatch."));
+         }
+
+         if (sealMode == SealModePassphrase && (iterations < MinPassphraseIterations || iterations > _maxAcceptedPassphraseIterations))
+         {
+            return new(SecretError.CorruptedData("Vault file passphrase iteration count is out of allowed bounds."));
+         }
+
+         var requiredGeneration = Math.Max(_generation, _options.MinimumExpectedGeneration);
+
+         if (fileGeneration < requiredGeneration)
+         {
+            SecretMetrics.RecordAuthFailure("vault_rollback");
+            pendingAudit = CreateAuditEvent(SecretAuditAction.UnsealFailed, _options.FilePath, 0, succeeded: false, SecretErrorCode.RollbackDetected);
+            return new(SecretError.Create(
+               SecretErrorCode.RollbackDetected,
+               $"Vault file generation {fileGeneration.ToString(CultureInfo.InvariantCulture)} is older than minimum expected generation {requiredGeneration.ToString(CultureInfo.InvariantCulture)}."));
+         }
+
+         if (sealMode != expectedMode)
+         {
+            RecordFailedUnsealLocked();
+            SecretMetrics.RecordAuthFailure("vault_seal_mode");
+            pendingAudit = CreateAuditEvent(SecretAuditAction.UnsealFailed, _options.FilePath, 0, succeeded: false, SecretErrorCode.InvalidUnsealKey);
+            return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Vault file was sealed using a different credential mode."));
+         }
+
+         candidateVmk = PinnedSecretBuffer.Allocate(AeadCipher.KeySizeBytes, attemptOsLock: true);
 
          Span<byte> vmkAad = stackalloc byte[4 + 1 + 1 + 1 + 8 + 4 + SaltSizeBytes];
          WriteVmkAad(vmkAad, algorithm, sealMode, fileGeneration, iterations, salt);
@@ -1275,7 +1703,7 @@ public sealed class SealedFileVault : ISecretVault
          {
             RecordFailedUnsealLocked();
             SecretMetrics.RecordAuthFailure("vault_unseal");
-            EmitAudit(SecretAuditAction.UnsealFailed, _options.FilePath, GetAuditGeneration(), succeeded: false, SecretErrorCode.InvalidUnsealKey);
+            pendingAudit = CreateAuditEvent(SecretAuditAction.UnsealFailed, _options.FilePath, GetAuditGeneration(), succeeded: false, SecretErrorCode.InvalidUnsealKey);
             return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Invalid vault unseal credential or corrupted header."));
          }
 
@@ -1290,7 +1718,7 @@ public sealed class SealedFileVault : ISecretVault
             if (decResult.Failed)
             {
                SecretMetrics.RecordAuthFailure("vault_payload");
-               EmitAudit(SecretAuditAction.UnsealFailed, _options.FilePath, GetAuditGeneration(), succeeded: false, SecretErrorCode.AuthenticationFailed);
+               pendingAudit = CreateAuditEvent(SecretAuditAction.UnsealFailed, _options.FilePath, GetAuditGeneration(), succeeded: false, SecretErrorCode.AuthenticationFailed);
                return decResult;
             }
 
@@ -1333,7 +1761,7 @@ public sealed class SealedFileVault : ISecretVault
             _isUnsealed = true;
             committed = true;
 
-            EmitAudit(SecretAuditAction.VaultUnsealed, _options.FilePath, GetAuditGeneration(), succeeded: true);
+            pendingAudit = CreateAuditEvent(SecretAuditAction.VaultUnsealed, _options.FilePath, GetAuditGeneration(), succeeded: true);
             return new();
          }
          finally
@@ -1346,24 +1774,31 @@ public sealed class SealedFileVault : ISecretVault
          if (!committed)
          {
             candidateKek.Dispose();
-            candidateVmk.Dispose();
+            candidateVmk?.Dispose();
          }
       }
    }
 
-   private VoidResult<SecretError> PersistAtomicLocked()
+   private VoidResult<SecretError> PersistAtomicLocked(out SecretAuditEvent? failureAudit)
    {
+      failureAudit = null;
+
       if (!_isUnsealed || _unsealKek is null || _vaultMasterKey is null || _kdfSalt is null)
       {
          return new(SecretError.VaultSealed());
       }
 
-      var nextGeneration = _generation + 1;
+      if (_generation == ulong.MaxValue)
+      {
+         return new(SecretError.InvalidArgument("Vault file generation counter has reached its maximum representable value."));
+      }
+
+      var nextGeneration = checked(_generation + 1);
 
       using var secretsSnapshot = _secrets.ExportBinarySnapshot();
       using var keyRingSnapshot = _keyRing.ExportBinarySnapshot();
 
-      var combinedLength = 8 + secretsSnapshot.Length + keyRingSnapshot.Length;
+      var combinedLength = checked(8 + secretsSnapshot.Length + keyRingSnapshot.Length);
       using var plaintextOwner = new SpanOwner<byte>(combinedLength, clearArray: true);
 
       try
@@ -1393,7 +1828,7 @@ public sealed class SealedFileVault : ISecretVault
             return wrapResult;
          }
 
-         var totalFileLength = HeaderSizeBytes + combinedLength;
+         var totalFileLength = checked(HeaderSizeBytes + combinedLength);
          using var fileOwner = new SpanOwner<byte>(totalFileLength, clearArray: false);
 
          WriteVaultHeaderPrefix(
@@ -1442,11 +1877,44 @@ public sealed class SealedFileVault : ISecretVault
 
             if (_options.MaintainBackupFile && File.Exists(_options.FilePath))
             {
-               File.Replace(tempPath, _options.FilePath, BackupFilePath, ignoreMetadataErrors: true);
+               if (OperatingSystem.IsWindows())
+               {
+                  File.Replace(tempPath, _options.FilePath, BackupFilePath, ignoreMetadataErrors: true);
+                  FileHardening.ApplyOwnerOnlyPermissions(_options.FilePath);
+                  FileHardening.ApplyOwnerOnlyPermissions(BackupFilePath);
+               }
+               else
+               {
+                  var backupTempPath = $"{BackupFilePath}.{Guid.NewGuid():N}.tmp";
+
+                  try
+                  {
+                     using (var sourceStream = new FileStream(_options.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                     using (var backupStream = CreateHardenedTempFileStream(backupTempPath))
+                     {
+                        sourceStream.CopyTo(backupStream);
+                        backupStream.Flush(flushToDisk: true);
+                     }
+
+                     FileHardening.ApplyOwnerOnlyPermissions(backupTempPath);
+                     File.Move(backupTempPath, BackupFilePath, overwrite: true);
+                  }
+                  finally
+                  {
+                     TryDeleteFileBestEffort(backupTempPath);
+                  }
+
+                  File.Move(tempPath, _options.FilePath, overwrite: true);
+               }
             }
             else
             {
                File.Move(tempPath, _options.FilePath, overwrite: true);
+
+               if (OperatingSystem.IsWindows())
+               {
+                  FileHardening.ApplyOwnerOnlyPermissions(_options.FilePath);
+               }
             }
 
             FileHardening.TryFlushParentDirectory(_options.FilePath);
@@ -1454,21 +1922,12 @@ public sealed class SealedFileVault : ISecretVault
          }
          catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
          {
-            EmitAudit(SecretAuditAction.AccessDenied, _options.FilePath, 0, succeeded: false, SecretErrorCode.StorageFailure);
+            failureAudit = CreateAuditEvent(SecretAuditAction.AccessDenied, _options.FilePath, 0, succeeded: false, SecretErrorCode.StorageFailure);
             return new(SecretError.StorageFailure($"Failed to persist sealed vault file: {ex.Message}"));
          }
          finally
          {
-            try
-            {
-               if (File.Exists(tempPath))
-               {
-                  File.Delete(tempPath);
-               }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-            }
+            TryDeleteFileBestEffort(tempPath);
          }
 
          return new();
@@ -1476,6 +1935,21 @@ public sealed class SealedFileVault : ISecretVault
       finally
       {
          CryptographicOperations.ZeroMemory(plaintextOwner.Span);
+      }
+   }
+
+   private static void TryDeleteFileBestEffort(string path)
+   {
+      try
+      {
+         if (File.Exists(path))
+         {
+            File.Delete(path);
+         }
+      }
+      catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+      {
+         // ignored
       }
    }
 
@@ -1498,8 +1972,10 @@ public sealed class SealedFileVault : ISecretVault
       return new FileStream(tempPath, streamOptions);
    }
 
-   private VoidResult<SecretError> CheckLockoutLocked()
+   private VoidResult<SecretError> CheckLockoutLocked(out SecretAuditEvent? lockoutAudit)
    {
+      lockoutAudit = null;
+
       if (!_lockedOutUntil.HasValue)
       {
          return new();
@@ -1509,7 +1985,7 @@ public sealed class SealedFileVault : ISecretVault
 
       if (now < _lockedOutUntil.Value)
       {
-         EmitAudit(SecretAuditAction.UnsealFailed, _options.FilePath, 0, succeeded: false, SecretErrorCode.VaultLockedOut);
+         lockoutAudit = CreateAuditEvent(SecretAuditAction.UnsealFailed, _options.FilePath, 0, succeeded: false, SecretErrorCode.VaultLockedOut);
          return new(SecretError.Create(SecretErrorCode.VaultLockedOut, "Vault unsealing is temporarily locked out after repeated failures."));
       }
 
@@ -1580,14 +2056,13 @@ public sealed class SealedFileVault : ISecretVault
    private uint GetAuditGeneration()
       => (uint)Math.Min(_generation, uint.MaxValue);
 
-   private void EmitAudit(
+   private SecretAuditEvent CreateAuditEvent(
       SecretAuditAction action,
       string target,
       uint version,
       bool succeeded,
       SecretErrorCode errorCode = SecretErrorCode.None)
-   {
-      var auditEvent = new SecretAuditEvent(
+      => new(
          _options.TimeProvider.GetUtcNow(),
          action,
          target,
@@ -1595,6 +2070,23 @@ public sealed class SealedFileVault : ISecretVault
          succeeded,
          errorCode);
 
+   private void RecordAuditIfPresent(SecretAuditEvent? auditEvent)
+   {
+      if (auditEvent.HasValue)
+      {
+         var evt = auditEvent.Value;
+         _options.AuditSink.Record(in evt);
+      }
+   }
+
+   private void EmitAudit(
+      SecretAuditAction action,
+      string target,
+      uint version,
+      bool succeeded,
+      SecretErrorCode errorCode = SecretErrorCode.None)
+   {
+      var auditEvent = CreateAuditEvent(action, target, version, succeeded, errorCode);
       _options.AuditSink.Record(in auditEvent);
    }
 

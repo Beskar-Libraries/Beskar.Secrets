@@ -154,6 +154,9 @@ public sealed class InMemorySecretVault : ISecretVault
          return new(SecretError.InvalidArgument("Secret name must not be empty."));
       }
 
+      Result<SecretEntry, SecretError> result;
+      SecretAuditEvent? pendingAudit = null;
+
       lock (_gate)
       {
          ThrowIfDisposed();
@@ -161,53 +164,59 @@ public sealed class InMemorySecretVault : ISecretVault
          if (!_secrets.TryGetValue(name, out var versions) || versions.Count == 0)
          {
             SecretMetrics.RecordVaultRead(hit: false);
-            EmitAudit(SecretAuditAction.SecretRead, name, version ?? 0, succeeded: false, SecretErrorCode.NotFound);
-            return new(SecretError.NotFound(name));
+            pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.SecretRead, name, version ?? 0, succeeded: false, SecretErrorCode.NotFound);
+            result = new(SecretError.NotFound(name));
          }
-
-         var target = version.HasValue ? FindVersion(versions, version.Value) : versions[^1];
-
-         if (target is null)
+         else
          {
-            SecretMetrics.RecordVaultRead(hit: false);
-            EmitAudit(SecretAuditAction.SecretRead, name, version ?? 0, succeeded: false, SecretErrorCode.NotFound);
-            return new(SecretError.NotFound(name));
+            var target = version.HasValue ? FindVersion(versions, version.Value) : versions[^1];
+
+            if (target is null)
+            {
+               SecretMetrics.RecordVaultRead(hit: false);
+               pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.SecretRead, name, version ?? 0, succeeded: false, SecretErrorCode.NotFound);
+               result = new(SecretError.NotFound(name));
+            }
+            else if (target.Metadata.IsDestroyed)
+            {
+               SecretMetrics.RecordVaultRead(hit: false);
+               pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.SecretRead, name, target.Metadata.Version, succeeded: false, SecretErrorCode.SecretDestroyed);
+               result = new(SecretError.Create(
+                  SecretErrorCode.SecretDestroyed,
+                  $"Secret '{name}' version {target.Metadata.Version.ToString(CultureInfo.InvariantCulture)} has been permanently destroyed."));
+            }
+            else if (target.Metadata.IsDeleted || target.Lease is null)
+            {
+               SecretMetrics.RecordVaultRead(hit: false);
+               pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.SecretRead, name, target.Metadata.Version, succeeded: false, SecretErrorCode.NotFound);
+               result = new(SecretError.NotFound(name));
+            }
+            else
+            {
+               var now = _timeProvider.GetUtcNow();
+               var allowExpiredRead = includeExpired && version.HasValue;
+
+               if (!allowExpiredRead && target.Metadata.ExpiresAt.HasValue && now >= target.Metadata.ExpiresAt.Value)
+               {
+                  SecretMetrics.RecordVaultRead(hit: false);
+                  pendingAudit = CreateAuditEvent(now, SecretAuditAction.SecretRead, name, target.Metadata.Version, succeeded: false, SecretErrorCode.SecretExpired);
+                  result = new(SecretError.Create(
+                     SecretErrorCode.SecretExpired,
+                     $"Secret '{name}' version {target.Metadata.Version.ToString(CultureInfo.InvariantCulture)} has expired."));
+               }
+               else
+               {
+                  var leaseCopy = SecretLease.CopyFrom(target.Lease.AsSpan());
+                  SecretMetrics.RecordVaultRead(hit: true);
+                  pendingAudit = CreateAuditEvent(now, SecretAuditAction.SecretRead, name, target.Metadata.Version, succeeded: true);
+                  result = new(new SecretEntry(target.Metadata, leaseCopy));
+               }
+            }
          }
-
-         if (target.Metadata.IsDestroyed)
-         {
-            SecretMetrics.RecordVaultRead(hit: false);
-            EmitAudit(SecretAuditAction.SecretRead, name, target.Metadata.Version, succeeded: false, SecretErrorCode.SecretDestroyed);
-            return new(SecretError.Create(
-               SecretErrorCode.SecretDestroyed,
-               $"Secret '{name}' version {target.Metadata.Version.ToString(CultureInfo.InvariantCulture)} has been permanently destroyed."));
-         }
-
-         if (target.Metadata.IsDeleted || target.Lease is null)
-         {
-            SecretMetrics.RecordVaultRead(hit: false);
-            EmitAudit(SecretAuditAction.SecretRead, name, target.Metadata.Version, succeeded: false, SecretErrorCode.NotFound);
-            return new(SecretError.NotFound(name));
-         }
-
-         var now = _timeProvider.GetUtcNow();
-         var allowExpiredRead = includeExpired && version.HasValue;
-
-         if (!allowExpiredRead && target.Metadata.ExpiresAt.HasValue && now >= target.Metadata.ExpiresAt.Value)
-         {
-            SecretMetrics.RecordVaultRead(hit: false);
-            EmitAudit(SecretAuditAction.SecretRead, name, target.Metadata.Version, succeeded: false, SecretErrorCode.SecretExpired);
-            return new(SecretError.Create(
-               SecretErrorCode.SecretExpired,
-               $"Secret '{name}' version {target.Metadata.Version.ToString(CultureInfo.InvariantCulture)} has expired."));
-         }
-
-         var leaseCopy = SecretLease.CopyFrom(target.Lease.AsSpan());
-         SecretMetrics.RecordVaultRead(hit: true);
-         EmitAudit(SecretAuditAction.SecretRead, name, target.Metadata.Version, succeeded: true);
-
-         return new(new SecretEntry(target.Metadata, leaseCopy));
       }
+
+      RecordAuditIfPresent(pendingAudit);
+      return result;
    }
 
    /// <summary>Synchronously stores a secret version with optional TTL, optimistic concurrency, tags, and max-version retention.</summary>
@@ -216,13 +225,13 @@ public sealed class InMemorySecretVault : ISecretVault
       ReadOnlySpan<byte> value,
       SecretPutOptions options = default)
    {
-      if (options.TimeToLive.HasValue && options.TimeToLive.Value <= TimeSpan.Zero)
+      var now = _timeProvider.GetUtcNow();
+
+      if (!TryComputeExpiresAt(now, options.TimeToLive, out var expiresAt))
       {
-         return new(SecretError.InvalidArgument("TimeToLive must be positive when specified."));
+         return new(SecretError.InvalidArgument("TimeToLive must be positive and within the valid timestamp range."));
       }
 
-      var now = _timeProvider.GetUtcNow();
-      DateTimeOffset? expiresAt = options.TimeToLive.HasValue ? now.Add(options.TimeToLive.Value) : null;
       return SetDeterministic(name, value, now, expiresAt, options.ExpectedVersion, options.MaxVersions, options.Tags);
    }
 
@@ -236,7 +245,8 @@ public sealed class InMemorySecretVault : ISecretVault
       int maxVersions = 0,
       IReadOnlyDictionary<string, string>? tags = null)
    {
-      var result = SetDeterministicCore(name, value, createdAt, expiresAt, expectedVersion, maxVersions, tags, out var pendingEvent, out var observersSnapshot);
+      var result = SetDeterministicCore(name, value, createdAt, expiresAt, expectedVersion, maxVersions, tags, deferSuccessSideEffects: false, out var pendingEvent, out var observersSnapshot, out var pendingAudit);
+      RecordAuditIfPresent(pendingAudit);
 
       if (pendingEvent.HasValue)
       {
@@ -253,7 +263,8 @@ public sealed class InMemorySecretVault : ISecretVault
    /// <summary>Deterministically soft-deletes a named secret using a caller-supplied timestamp.</summary>
    public VoidResult<SecretError> DeleteDeterministic(string name, DateTimeOffset deletedAt)
    {
-      var result = DeleteDeterministicCore(name, deletedAt, out var pendingEvent, out var observersSnapshot);
+      var result = DeleteDeterministicCore(name, deletedAt, deferSuccessSideEffects: false, out var pendingEvent, out var observersSnapshot, out var pendingAudit);
+      RecordAuditIfPresent(pendingAudit);
 
       if (pendingEvent.HasValue)
       {
@@ -270,7 +281,8 @@ public sealed class InMemorySecretVault : ISecretVault
    /// <summary>Deterministically restores a previously soft-deleted secret using a caller-supplied timestamp.</summary>
    public VoidResult<SecretError> UndeleteDeterministic(string name, DateTimeOffset restoredAt)
    {
-      var result = UndeleteDeterministicCore(name, restoredAt, out var pendingEvent, out var observersSnapshot);
+      var result = UndeleteDeterministicCore(name, restoredAt, deferSuccessSideEffects: false, out var pendingEvent, out var observersSnapshot, out var pendingAudit);
+      RecordAuditIfPresent(pendingAudit);
 
       if (pendingEvent.HasValue)
       {
@@ -287,7 +299,8 @@ public sealed class InMemorySecretVault : ISecretVault
    /// <summary>Deterministically zeroes and destroys one or all versions of a secret.</summary>
    public VoidResult<SecretError> DestroyDeterministic(string name, uint? version, DateTimeOffset destroyedAt)
    {
-      var result = DestroyDeterministicCore(name, version, destroyedAt, out var pendingEvent, out var observersSnapshot);
+      var result = DestroyDeterministicCore(name, version, destroyedAt, deferSuccessSideEffects: false, out var pendingEvent, out var observersSnapshot, out var pendingAudit);
+      RecordAuditIfPresent(pendingAudit);
 
       if (pendingEvent.HasValue)
       {
@@ -415,24 +428,24 @@ public sealed class InMemorySecretVault : ISecretVault
 
          foreach (var list in _secrets.Values)
          {
-            totalCount += list.Count;
+            totalCount = checked(totalCount + list.Count);
 
             foreach (var record in list)
             {
                var nameByteCount = Encoding.UTF8.GetByteCount(record.Metadata.Name);
                var valueLen = record.Lease is not null && !record.Lease.IsDisposed ? record.Lease.Length : 0;
 
-               exactSize += 4 + nameByteCount + 4 + 8 + 1 + (record.Metadata.ExpiresAt.HasValue ? 8 : 0) + 1 + 1 + 4;
+               exactSize = checked(exactSize + 4 + nameByteCount + 4 + 8 + 1 + (record.Metadata.ExpiresAt.HasValue ? 8 : 0) + 1 + 1 + 4);
 
                if (record.Metadata.Tags is not null)
                {
                   foreach (var tag in record.Metadata.Tags)
                   {
-                     exactSize += 4 + Encoding.UTF8.GetByteCount(tag.Key) + 4 + Encoding.UTF8.GetByteCount(tag.Value);
+                     exactSize = checked(exactSize + 4 + Encoding.UTF8.GetByteCount(tag.Key) + 4 + Encoding.UTF8.GetByteCount(tag.Value));
                   }
                }
 
-               exactSize += 4 + valueLen;
+               exactSize = checked(exactSize + 4 + valueLen);
             }
          }
 
@@ -600,11 +613,32 @@ public sealed class InMemorySecretVault : ISecretVault
             }
 
             var secretVersion = reader.ReadBigEndian<uint>();
+
+            if (secretVersion == 0)
+            {
+               return new(SecretError.CorruptedData("Secret version in snapshot must be greater than zero."));
+            }
+
             var createdTicks = reader.ReadBigEndian<long>();
-            var hasExpiry = reader.ReadByte() != 0;
+            var hasExpiryByte = reader.ReadByte();
+
+            if (hasExpiryByte > 1)
+            {
+               return new(SecretError.CorruptedData("Invalid expiry flag in snapshot."));
+            }
+
+            var hasExpiry = hasExpiryByte == 1;
             DateTimeOffset? expiresAt = hasExpiry ? new DateTimeOffset(reader.ReadBigEndian<long>(), TimeSpan.Zero) : null;
-            var isDeleted = reader.ReadByte() != 0;
-            var isDestroyed = reader.ReadByte() != 0;
+            var isDeletedByte = reader.ReadByte();
+            var isDestroyedByte = reader.ReadByte();
+
+            if (isDeletedByte > 1 || isDestroyedByte > 1)
+            {
+               return new(SecretError.CorruptedData("Invalid lifecycle flag in snapshot."));
+            }
+
+            var isDeleted = isDeletedByte == 1;
+            var isDestroyed = isDestroyedByte == 1;
             var tagCount = reader.ReadBigEndian<int>();
 
             if (tagCount < 0 || tagCount > reader.BytesRemaining / 8)
@@ -649,6 +683,11 @@ public sealed class InMemorySecretVault : ISecretVault
                return new(SecretError.CorruptedData("Invalid secret value length in snapshot."));
             }
 
+            if (isDestroyed && valueLen != 0)
+            {
+               return new(SecretError.CorruptedData("Destroyed secret entry in snapshot must not contain value bytes."));
+            }
+
             SecretLease? lease = null;
 
             if (valueLen > 0)
@@ -666,6 +705,11 @@ public sealed class InMemorySecretVault : ISecretVault
             {
                list = [];
                restored[name] = list;
+            }
+            else if (list.Count > 0 && secretVersion <= list[^1].Metadata.Version)
+            {
+               lease?.Dispose();
+               return new(SecretError.CorruptedData("Secret versions in snapshot must be strictly ascending and unique."));
             }
 
             list.Add(new StoredSecretRecord(metadata, lease));
@@ -820,17 +864,19 @@ public sealed class InMemorySecretVault : ISecretVault
       string name,
       ReadOnlySpan<byte> value,
       SecretPutOptions options,
-      out SecretChangeEvent? pendingEvent)
+      out SecretChangeEvent? pendingEvent,
+      out SecretAuditEvent? pendingAudit)
    {
-      if (options.TimeToLive.HasValue && options.TimeToLive.Value <= TimeSpan.Zero)
+      var now = _timeProvider.GetUtcNow();
+
+      if (!TryComputeExpiresAt(now, options.TimeToLive, out var expiresAt))
       {
          pendingEvent = null;
-         return new(SecretError.InvalidArgument("TimeToLive must be positive when specified."));
+         pendingAudit = null;
+         return new(SecretError.InvalidArgument("TimeToLive must be positive and within the valid timestamp range."));
       }
 
-      var now = _timeProvider.GetUtcNow();
-      DateTimeOffset? expiresAt = options.TimeToLive.HasValue ? now.Add(options.TimeToLive.Value) : null;
-      return SetDeterministicCore(name, value, now, expiresAt, options.ExpectedVersion, options.MaxVersions, options.Tags, out pendingEvent, out _);
+      return SetDeterministicCore(name, value, now, expiresAt, options.ExpectedVersion, options.MaxVersions, options.Tags, deferSuccessSideEffects: true, out pendingEvent, out _, out pendingAudit);
    }
 
    internal Result<SecretMetadata, SecretError> SetDeterministicDeferred(
@@ -842,25 +888,128 @@ public sealed class InMemorySecretVault : ISecretVault
       int maxVersions,
       IReadOnlyDictionary<string, string>? tags,
       out SecretChangeEvent? pendingEvent)
-      => SetDeterministicCore(name, value, createdAt, expiresAt, expectedVersion, maxVersions, tags, out pendingEvent, out _);
+   {
+      var result = SetDeterministicCore(name, value, createdAt, expiresAt, expectedVersion, maxVersions, tags, deferSuccessSideEffects: false, out pendingEvent, out _, out var pendingAudit);
+      RecordAuditIfPresent(pendingAudit);
+      return result;
+   }
 
-   internal VoidResult<SecretError> DeleteDeferred(string name, out SecretChangeEvent? pendingEvent)
-      => DeleteDeterministicCore(name, _timeProvider.GetUtcNow(), out pendingEvent, out _);
+   internal VoidResult<SecretError> DeleteDeferred(
+      string name,
+      out SecretChangeEvent? pendingEvent,
+      out SecretAuditEvent? pendingAudit)
+      => DeleteDeterministicCore(name, _timeProvider.GetUtcNow(), deferSuccessSideEffects: true, out pendingEvent, out _, out pendingAudit);
 
    internal VoidResult<SecretError> DeleteDeterministicDeferred(string name, DateTimeOffset deletedAt, out SecretChangeEvent? pendingEvent)
-      => DeleteDeterministicCore(name, deletedAt, out pendingEvent, out _);
+   {
+      var result = DeleteDeterministicCore(name, deletedAt, deferSuccessSideEffects: false, out pendingEvent, out _, out var pendingAudit);
+      RecordAuditIfPresent(pendingAudit);
+      return result;
+   }
 
-   internal VoidResult<SecretError> UndeleteDeferred(string name, out SecretChangeEvent? pendingEvent)
-      => UndeleteDeterministicCore(name, _timeProvider.GetUtcNow(), out pendingEvent, out _);
+   internal VoidResult<SecretError> UndeleteDeferred(
+      string name,
+      out SecretChangeEvent? pendingEvent,
+      out SecretAuditEvent? pendingAudit)
+      => UndeleteDeterministicCore(name, _timeProvider.GetUtcNow(), deferSuccessSideEffects: true, out pendingEvent, out _, out pendingAudit);
 
    internal VoidResult<SecretError> UndeleteDeterministicDeferred(string name, DateTimeOffset restoredAt, out SecretChangeEvent? pendingEvent)
-      => UndeleteDeterministicCore(name, restoredAt, out pendingEvent, out _);
+   {
+      var result = UndeleteDeterministicCore(name, restoredAt, deferSuccessSideEffects: false, out pendingEvent, out _, out var pendingAudit);
+      RecordAuditIfPresent(pendingAudit);
+      return result;
+   }
 
-   internal VoidResult<SecretError> DestroyDeferred(string name, uint? version, out SecretChangeEvent? pendingEvent)
-      => DestroyDeterministicCore(name, version, _timeProvider.GetUtcNow(), out pendingEvent, out _);
+   internal VoidResult<SecretError> DestroyDeferred(
+      string name,
+      uint? version,
+      out SecretChangeEvent? pendingEvent,
+      out SecretAuditEvent? pendingAudit)
+      => DestroyDeterministicCore(name, version, _timeProvider.GetUtcNow(), deferSuccessSideEffects: true, out pendingEvent, out _, out pendingAudit);
 
    internal VoidResult<SecretError> DestroyDeterministicDeferred(string name, uint? version, DateTimeOffset destroyedAt, out SecretChangeEvent? pendingEvent)
-      => DestroyDeterministicCore(name, version, destroyedAt, out pendingEvent, out _);
+   {
+      var result = DestroyDeterministicCore(name, version, destroyedAt, deferSuccessSideEffects: false, out pendingEvent, out _, out var pendingAudit);
+      RecordAuditIfPresent(pendingAudit);
+      return result;
+   }
+
+   internal Result<SecretEntry, SecretError> GetDeferredAudit(
+      string name,
+      uint? version,
+      bool includeExpired,
+      out SecretAuditEvent? pendingAudit)
+   {
+      pendingAudit = null;
+
+      if (string.IsNullOrWhiteSpace(name))
+      {
+         return new(SecretError.InvalidArgument("Secret name must not be empty."));
+      }
+
+      lock (_gate)
+      {
+         ThrowIfDisposed();
+
+         if (!_secrets.TryGetValue(name, out var versions) || versions.Count == 0)
+         {
+            SecretMetrics.RecordVaultRead(hit: false);
+            pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.SecretRead, name, version ?? 0, succeeded: false, SecretErrorCode.NotFound);
+            return new(SecretError.NotFound(name));
+         }
+
+         var target = version.HasValue ? FindVersion(versions, version.Value) : versions[^1];
+
+         if (target is null)
+         {
+            SecretMetrics.RecordVaultRead(hit: false);
+            pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.SecretRead, name, version ?? 0, succeeded: false, SecretErrorCode.NotFound);
+            return new(SecretError.NotFound(name));
+         }
+
+         if (target.Metadata.IsDestroyed)
+         {
+            SecretMetrics.RecordVaultRead(hit: false);
+            pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.SecretRead, name, target.Metadata.Version, succeeded: false, SecretErrorCode.SecretDestroyed);
+            return new(SecretError.Create(
+               SecretErrorCode.SecretDestroyed,
+               $"Secret '{name}' version {target.Metadata.Version.ToString(CultureInfo.InvariantCulture)} has been permanently destroyed."));
+         }
+
+         if (target.Metadata.IsDeleted || target.Lease is null)
+         {
+            SecretMetrics.RecordVaultRead(hit: false);
+            pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.SecretRead, name, target.Metadata.Version, succeeded: false, SecretErrorCode.NotFound);
+            return new(SecretError.NotFound(name));
+         }
+
+         var now = _timeProvider.GetUtcNow();
+         var allowExpiredRead = includeExpired && version.HasValue;
+
+         if (!allowExpiredRead && target.Metadata.ExpiresAt.HasValue && now >= target.Metadata.ExpiresAt.Value)
+         {
+            SecretMetrics.RecordVaultRead(hit: false);
+            pendingAudit = CreateAuditEvent(now, SecretAuditAction.SecretRead, name, target.Metadata.Version, succeeded: false, SecretErrorCode.SecretExpired);
+            return new(SecretError.Create(
+               SecretErrorCode.SecretExpired,
+               $"Secret '{name}' version {target.Metadata.Version.ToString(CultureInfo.InvariantCulture)} has expired."));
+         }
+
+         var leaseCopy = SecretLease.CopyFrom(target.Lease.AsSpan());
+         SecretMetrics.RecordVaultRead(hit: true);
+         pendingAudit = CreateAuditEvent(now, SecretAuditAction.SecretRead, name, target.Metadata.Version, succeeded: true);
+         return new(new SecretEntry(target.Metadata, leaseCopy));
+      }
+   }
+
+   internal void RecordAuditIfPresent(SecretAuditEvent? auditEvent)
+   {
+      if (auditEvent.HasValue)
+      {
+         var evt = auditEvent.Value;
+         _auditSink.Record(in evt);
+      }
+   }
 
    internal void NotifyDeferred(in SecretChangeEvent changeEvent)
    {
@@ -912,11 +1061,14 @@ public sealed class InMemorySecretVault : ISecretVault
       uint? expectedVersion,
       int maxVersions,
       IReadOnlyDictionary<string, string>? tags,
+      bool deferSuccessSideEffects,
       out SecretChangeEvent? pendingEvent,
-      out ISecretChangeObserver[] observersSnapshot)
+      out ISecretChangeObserver[] observersSnapshot,
+      out SecretAuditEvent? pendingAudit)
    {
       pendingEvent = null;
       observersSnapshot = [];
+      pendingAudit = null;
 
       if (string.IsNullOrWhiteSpace(name))
       {
@@ -956,7 +1108,7 @@ public sealed class InMemorySecretVault : ISecretVault
          if (expectedVersion.HasValue && expectedVersion.Value != currentVersion)
          {
             SecretMetrics.RecordVaultWrite(succeeded: false);
-            EmitAudit(SecretAuditAction.SecretWritten, name, currentVersion, succeeded: false, SecretErrorCode.VersionConflict);
+            pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.SecretWritten, name, currentVersion, succeeded: false, SecretErrorCode.VersionConflict);
             return new(SecretError.VersionConflict(
                $"Secret '{name}' expected version {expectedVersion.Value.ToString(CultureInfo.InvariantCulture)}, but current version is {currentVersion.ToString(CultureInfo.InvariantCulture)}."));
          }
@@ -968,7 +1120,7 @@ public sealed class InMemorySecretVault : ISecretVault
          {
             SecretMetrics.RecordVaultWrite(succeeded: false);
             SecretMetrics.RecordGuardedOperation("byok_max_versions_prune");
-            EmitAudit(SecretAuditAction.OperationGuarded, name, currentVersion, succeeded: false, SecretErrorCode.OperationGuarded);
+            pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.OperationGuarded, name, currentVersion, succeeded: false, SecretErrorCode.OperationGuarded);
             return new(SecretError.OperationGuarded(
                $"Secret '{name}' is protected by '{SecretPutOptions.RetainAllVersionsTag}'; setting MaxVersions > 0 would permanently prune historical encryption key versions."));
          }
@@ -995,8 +1147,12 @@ public sealed class InMemorySecretVault : ISecretVault
             }
          }
 
-         SecretMetrics.RecordVaultWrite(succeeded: true);
-         EmitAudit(SecretAuditAction.SecretWritten, name, nextVersion, succeeded: true);
+         if (!deferSuccessSideEffects)
+         {
+            SecretMetrics.RecordVaultWrite(succeeded: true);
+         }
+
+         pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.SecretWritten, name, nextVersion, succeeded: true);
          observersSnapshot = SnapshotObserversLocked();
          pendingEvent = new SecretChangeEvent(createdAt, SecretChangeKind.Written, name, metadata.Version);
       }
@@ -1007,11 +1163,15 @@ public sealed class InMemorySecretVault : ISecretVault
    private VoidResult<SecretError> DeleteDeterministicCore(
       string name,
       DateTimeOffset deletedAt,
+      bool deferSuccessSideEffects,
       out SecretChangeEvent? pendingEvent,
-      out ISecretChangeObserver[] observersSnapshot)
+      out ISecretChangeObserver[] observersSnapshot,
+      out SecretAuditEvent? pendingAudit)
    {
+      _ = deferSuccessSideEffects;
       pendingEvent = null;
       observersSnapshot = [];
+      pendingAudit = null;
 
       if (string.IsNullOrWhiteSpace(name))
       {
@@ -1028,25 +1188,43 @@ public sealed class InMemorySecretVault : ISecretVault
          }
 
          var latest = versions[^1];
+         var anyNonDestroyed = false;
+         var anyActiveNonDeleted = false;
 
-         if (latest.Metadata.IsDestroyed)
+         for (var i = 0; i < versions.Count; i++)
+         {
+            if (!versions[i].Metadata.IsDestroyed)
+            {
+               anyNonDestroyed = true;
+
+               if (!versions[i].Metadata.IsDeleted)
+               {
+                  anyActiveNonDeleted = true;
+               }
+            }
+         }
+
+         if (!anyNonDestroyed)
          {
             return new(SecretError.Create(SecretErrorCode.SecretDestroyed, $"Secret '{name}' has already been destroyed."));
          }
 
-         if (latest.Metadata.IsDeleted)
+         if (!anyActiveNonDeleted)
          {
             return new(SecretError.NotFound(name));
          }
 
          for (var i = 0; i < versions.Count; i++)
          {
-            versions[i].Metadata = versions[i].Metadata with { IsDeleted = true };
+            if (!versions[i].Metadata.IsDestroyed)
+            {
+               versions[i].Metadata = versions[i].Metadata with { IsDeleted = true };
+            }
          }
 
          var affectedVersion = latest.Metadata.Version;
 
-         EmitAudit(SecretAuditAction.SecretDeleted, name, affectedVersion, succeeded: true);
+         pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.SecretDeleted, name, affectedVersion, succeeded: true);
          observersSnapshot = SnapshotObserversLocked();
          pendingEvent = new SecretChangeEvent(deletedAt, SecretChangeKind.SoftDeleted, name, affectedVersion);
       }
@@ -1057,11 +1235,15 @@ public sealed class InMemorySecretVault : ISecretVault
    private VoidResult<SecretError> UndeleteDeterministicCore(
       string name,
       DateTimeOffset restoredAt,
+      bool deferSuccessSideEffects,
       out SecretChangeEvent? pendingEvent,
-      out ISecretChangeObserver[] observersSnapshot)
+      out ISecretChangeObserver[] observersSnapshot,
+      out SecretAuditEvent? pendingAudit)
    {
+      _ = deferSuccessSideEffects;
       pendingEvent = null;
       observersSnapshot = [];
+      pendingAudit = null;
 
       if (string.IsNullOrWhiteSpace(name))
       {
@@ -1078,20 +1260,40 @@ public sealed class InMemorySecretVault : ISecretVault
          }
 
          var latest = versions[^1];
+         var anyRestorable = false;
+         var anyDeletedNonDestroyed = false;
 
-         if (latest.Metadata.IsDestroyed || latest.Lease is null)
+         for (var i = 0; i < versions.Count; i++)
+         {
+            if (!versions[i].Metadata.IsDestroyed && versions[i].Lease is not null)
+            {
+               anyRestorable = true;
+
+               if (versions[i].Metadata.IsDeleted)
+               {
+                  anyDeletedNonDestroyed = true;
+               }
+            }
+         }
+
+         if (!anyRestorable)
          {
             return new(SecretError.Create(SecretErrorCode.SecretDestroyed, $"Secret '{name}' has been permanently destroyed and cannot be undeleted."));
          }
 
-         if (!latest.Metadata.IsDeleted)
+         if (!anyDeletedNonDestroyed)
          {
+            if (latest.Metadata.IsDestroyed || latest.Lease is null)
+            {
+               return new(SecretError.Create(SecretErrorCode.SecretDestroyed, $"Secret '{name}' has been permanently destroyed and cannot be undeleted."));
+            }
+
             return new();
          }
 
          for (var i = 0; i < versions.Count; i++)
          {
-            if (!versions[i].Metadata.IsDestroyed)
+            if (!versions[i].Metadata.IsDestroyed && versions[i].Lease is not null)
             {
                versions[i].Metadata = versions[i].Metadata with { IsDeleted = false };
             }
@@ -1099,7 +1301,7 @@ public sealed class InMemorySecretVault : ISecretVault
 
          var affectedVersion = latest.Metadata.Version;
 
-         EmitAudit(SecretAuditAction.SecretUndeleted, name, affectedVersion, succeeded: true);
+         pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.SecretUndeleted, name, affectedVersion, succeeded: true);
          observersSnapshot = SnapshotObserversLocked();
          pendingEvent = new SecretChangeEvent(restoredAt, SecretChangeKind.Undeleted, name, affectedVersion);
       }
@@ -1111,11 +1313,15 @@ public sealed class InMemorySecretVault : ISecretVault
       string name,
       uint? version,
       DateTimeOffset destroyedAt,
+      bool deferSuccessSideEffects,
       out SecretChangeEvent? pendingEvent,
-      out ISecretChangeObserver[] observersSnapshot)
+      out ISecretChangeObserver[] observersSnapshot,
+      out SecretAuditEvent? pendingAudit)
    {
+      _ = deferSuccessSideEffects;
       pendingEvent = null;
       observersSnapshot = [];
+      pendingAudit = null;
 
       if (string.IsNullOrWhiteSpace(name))
       {
@@ -1150,7 +1356,7 @@ public sealed class InMemorySecretVault : ISecretVault
             }
          }
 
-         EmitAudit(SecretAuditAction.SecretDestroyed, name, version ?? 0, succeeded: true);
+         pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.SecretDestroyed, name, version ?? 0, succeeded: true);
          observersSnapshot = SnapshotObserversLocked();
          pendingEvent = new SecretChangeEvent(destroyedAt, SecretChangeKind.Destroyed, name, version ?? 0);
       }
@@ -1290,23 +1496,32 @@ public sealed class InMemorySecretVault : ISecretVault
       return false;
    }
 
-   private void EmitAudit(
+   private static bool TryComputeExpiresAt(DateTimeOffset now, TimeSpan? ttl, out DateTimeOffset? expiresAt)
+   {
+      if (!ttl.HasValue)
+      {
+         expiresAt = null;
+         return true;
+      }
+
+      if (ttl.Value <= TimeSpan.Zero || ttl.Value > DateTimeOffset.MaxValue - now)
+      {
+         expiresAt = null;
+         return false;
+      }
+
+      expiresAt = now.Add(ttl.Value);
+      return true;
+   }
+
+   private static SecretAuditEvent CreateAuditEvent(
+      DateTimeOffset timestamp,
       SecretAuditAction action,
       string target,
       uint version,
       bool succeeded,
       SecretErrorCode errorCode = SecretErrorCode.None)
-   {
-      var auditEvent = new SecretAuditEvent(
-         _timeProvider.GetUtcNow(),
-         action,
-         target,
-         version,
-         succeeded,
-         errorCode);
-
-      _auditSink.Record(in auditEvent);
-   }
+      => new(timestamp, action, target, version, succeeded, errorCode);
 
    private void ThrowIfDisposed()
    {

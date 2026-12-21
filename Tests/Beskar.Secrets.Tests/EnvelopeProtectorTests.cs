@@ -225,4 +225,19 @@ public sealed class EnvelopeProtectorTests
       using var decrypted = protector.DecryptToLease(shiftedForward.AsSpan(4, envLen), aad).Success!;
       await Assert.That(decrypted.AsSpan().SequenceEqual(plaintext)).IsTrue();
    }
+
+   [Test]
+   public async Task EncryptToArrayAndBufferWriterReturnInvalidArgumentConsistentlyWithoutThrowing()
+   {
+      using var ring = new InMemoryKeyRing();
+      var protector = new EnvelopeProtector(ring);
+      var writer = new ArrayBufferWriter<byte>();
+      var oversizedKeyName = new string('k', ushort.MaxValue + 1);
+
+      await Assert.That(protector.EncryptToArray("", "hello"u8).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+      await Assert.That(protector.Encrypt("", "hello"u8, writer).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+      await Assert.That(protector.EncryptToArray(oversizedKeyName, "hello"u8).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+      await Assert.That(protector.Encrypt(oversizedKeyName, "hello"u8, writer).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+      await Assert.That(writer.WrittenCount).IsEqualTo(0);
+   }
 }

@@ -19,6 +19,12 @@ public sealed class SealedFileVaultOptions
    /// <summary>Gets or sets the PBKDF2-SHA512 iteration count when sealing or unsealing with a passphrase.</summary>
    public int PassphraseIterations { get; init; } = KeyDerivation.DefaultPassphraseIterations;
 
+   /// <summary>
+   /// Gets or sets the maximum PBKDF2-SHA512 iteration count accepted from a vault file header during passphrase unseal.
+   /// Prevents pre-authentication CPU exhaustion from tampered vault headers. Defaults to 2,000,000.
+   /// </summary>
+   public int MaxAcceptedPassphraseIterations { get; init; } = 2_000_000;
+
    /// <summary>Gets or sets the maximum consecutive failed unseal attempts before enforcing a temporary lockout. Defaults to 5.</summary>
    public int MaxFailedUnsealAttempts { get; init; } = 5;
 

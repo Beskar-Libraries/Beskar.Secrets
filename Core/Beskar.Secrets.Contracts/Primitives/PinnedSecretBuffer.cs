@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -126,28 +127,83 @@ public sealed unsafe class PinnedSecretBuffer : IDisposable
       }
    }
 
-   /// <summary>Returns a read-only span over the unmanaged secret bytes.</summary>
+   /// <summary>
+   /// Returns a read-only span over the unmanaged secret bytes.
+   /// Callers must ensure this buffer is not disposed concurrently while the returned span is in use;
+   /// prefer <see cref="UseSpan{TState}"/> or <see cref="TryCopyTo"/> when sharing across threads.
+   /// </summary>
    public ReadOnlySpan<byte> AsSpan()
    {
-      ThrowIfDisposed();
-
-      var ptr = _pointer;
-      var len = _length;
-
-      ThrowIfDisposed();
-      return ptr == null ? [] : new ReadOnlySpan<byte>(ptr, len);
+      lock (_gate)
+      {
+         ThrowIfDisposed();
+         return _pointer == null ? [] : new ReadOnlySpan<byte>(_pointer, _length);
+      }
    }
 
-   /// <summary>Returns a mutable span over the unmanaged secret bytes.</summary>
+   /// <summary>
+   /// Returns a mutable span over the unmanaged secret bytes.
+   /// Callers must ensure this buffer is not disposed concurrently while the returned span is in use;
+   /// prefer <see cref="UseMutableSpan{TState}"/> when sharing across threads.
+   /// </summary>
    public Span<byte> AsMutableSpan()
    {
-      ThrowIfDisposed();
+      lock (_gate)
+      {
+         ThrowIfDisposed();
+         return _pointer == null ? [] : new Span<byte>(_pointer, _length);
+      }
+   }
 
-      var ptr = _pointer;
-      var len = _length;
+   /// <summary>Executes <paramref name="action"/> with a read-only span while holding the disposal gate and rooting this buffer against premature GC finalization.</summary>
+   public void UseSpan<TState>(TState state, ReadOnlySpanAction<byte, TState> action)
+   {
+      ArgumentNullException.ThrowIfNull(action);
 
-      ThrowIfDisposed();
-      return ptr == null ? [] : new Span<byte>(ptr, len);
+      lock (_gate)
+      {
+         ThrowIfDisposed();
+         action(_pointer == null ? [] : new ReadOnlySpan<byte>(_pointer, _length), state);
+      }
+
+      GC.KeepAlive(this);
+   }
+
+   /// <summary>Executes <paramref name="action"/> with a mutable span while holding the disposal gate and rooting this buffer against premature GC finalization.</summary>
+   public void UseMutableSpan<TState>(TState state, SpanAction<byte, TState> action)
+   {
+      ArgumentNullException.ThrowIfNull(action);
+
+      lock (_gate)
+      {
+         ThrowIfDisposed();
+         action(_pointer == null ? [] : new Span<byte>(_pointer, _length), state);
+      }
+
+      GC.KeepAlive(this);
+   }
+
+   /// <summary>Atomically copies the unmanaged secret bytes into <paramref name="destination"/> under the disposal gate.</summary>
+   public bool TryCopyTo(Span<byte> destination, out int bytesWritten)
+   {
+      lock (_gate)
+      {
+         ThrowIfDisposed();
+
+         if (destination.Length < _length)
+         {
+            bytesWritten = 0;
+            return false;
+         }
+
+         if (_pointer != null && _length > 0)
+         {
+            new ReadOnlySpan<byte>(_pointer, _length).CopyTo(destination);
+         }
+
+         bytesWritten = _length;
+         return true;
+      }
    }
 
    /// <summary>Performs a constant-time equality check against another byte span.</summary>
@@ -335,6 +391,7 @@ public sealed unsafe class PinnedSecretBuffer : IDisposable
       }
       catch
       {
+         // ignored
       }
 
       return false;
@@ -355,6 +412,7 @@ public sealed unsafe class PinnedSecretBuffer : IDisposable
       }
       catch
       {
+         // ignored
       }
    }
 

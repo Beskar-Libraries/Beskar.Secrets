@@ -162,4 +162,44 @@ public sealed class PassphraseAndDpapiWrappingTests
       await Assert.That(async () => await wrapper.WrapKeyAsync(new byte[32])).Throws<ObjectDisposedException>();
       await Assert.That(async () => await wrapper.UnwrapKeyAsync(new byte[32])).Throws<ObjectDisposedException>();
    }
+
+   [Test]
+   public async Task WindowsDpapiWrapperPreventsCrossScopeUnwrapBetweenLocalMachineAndCurrentUser()
+   {
+      if (!OperatingSystem.IsWindows())
+      {
+         return;
+      }
+
+      using var machineWrapper = new WindowsDpapiKeyWrappingProvider(DpapiScope.LocalMachine);
+      using var userWrapper = new WindowsDpapiKeyWrappingProvider(DpapiScope.CurrentUser);
+
+      var key = new byte[32];
+      RandomNumberGenerator.Fill(key);
+
+      var machineBlob = (await machineWrapper.WrapKeyAsync(key)).Success!;
+      var crossUnwrap = await userWrapper.UnwrapKeyAsync(machineBlob);
+
+      await Assert.That(crossUnwrap.Failed).IsTrue();
+      await Assert.That(crossUnwrap.Error.Code).IsEqualTo(SecretErrorCode.InvalidUnsealKey);
+
+      using var sameScopeUnwrap = (await machineWrapper.UnwrapKeyAsync(machineBlob)).Success!;
+      await Assert.That(sameScopeUnwrap.FixedTimeEquals(key)).IsTrue();
+   }
+
+   [Test]
+   public async Task PassphraseWrapperEnforcesCustomMaxAcceptedUnwrapIterations()
+   {
+      using var highCostWrapper = new PassphraseKeyWrappingProvider("strong-pass", iterations: 5_000);
+      using var cappedUnwrapper = new PassphraseKeyWrappingProvider("strong-pass", iterations: 1_000, maxAcceptedUnwrapIterations: 2_000);
+
+      var key = new byte[32];
+      RandomNumberGenerator.Fill(key);
+
+      var wrapped = (await highCostWrapper.WrapKeyAsync(key)).Success!;
+      var result = await cappedUnwrapper.UnwrapKeyAsync(wrapped);
+
+      await Assert.That(result.Failed).IsTrue();
+      await Assert.That(result.Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+   }
 }

@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Beskar.Memory.Results;
 using Beskar.Secrets.Contracts.Enums;
 using Beskar.Secrets.Contracts.Interfaces;
@@ -16,8 +17,9 @@ namespace Beskar.Secrets.KeyProviders.Providers;
 /// </summary>
 public sealed class AutoUnsealRootKeyProvider : IRootKeyProvider
 {
-   private const int MaxLockWaitAttempts = 100;
+   private const int MaxLockWaitAttempts = 400;
    private const int MaxWrappedKeyFileBytes = 64 * 1024;
+   private const int PosixEexist = 17;
 
    private readonly string _wrappedKeyFilePath;
    private readonly IKeyWrappingProvider _wrappingProvider;
@@ -110,7 +112,13 @@ public sealed class AutoUnsealRootKeyProvider : IRootKeyProvider
                   return new(wrapResult.Error);
                }
 
-               if (TryWriteCreateNewAtomic(_wrappedKeyFilePath, wrapResult.Success!))
+               if (wrapResult.Success is null || wrapResult.Success.Length == 0)
+               {
+                  freshKey.Dispose();
+                  return new(SecretError.CorruptedData("Key wrapping provider returned an empty wrapped key blob."));
+               }
+
+               if (TryWriteCreateNewAtomic(_wrappedKeyFilePath, wrapResult.Success))
                {
                   return new(freshKey);
                }
@@ -286,6 +294,19 @@ public sealed class AutoUnsealRootKeyProvider : IRootKeyProvider
 
          try
          {
+            if (!OperatingSystem.IsWindows())
+            {
+               if (TryPosixHardLinkCreateNew(tempPath, targetPath, out var linked))
+               {
+                  if (linked)
+                  {
+                     FileHardening.TryFlushParentDirectory(targetPath);
+                  }
+
+                  return linked;
+               }
+            }
+
             File.Move(tempPath, targetPath, overwrite: false);
             FileHardening.TryFlushParentDirectory(targetPath);
             return true;
@@ -301,6 +322,34 @@ public sealed class AutoUnsealRootKeyProvider : IRootKeyProvider
       }
    }
 
+   private static bool TryPosixHardLinkCreateNew(string sourcePath, string targetPath, out bool created)
+   {
+      try
+      {
+         if (PosixLink(sourcePath, targetPath) == 0)
+         {
+            created = true;
+            return true;
+         }
+
+         var errno = Marshal.GetLastPInvokeError();
+
+         if (errno == PosixEexist || File.Exists(targetPath))
+         {
+            created = false;
+            return true;
+         }
+
+         created = false;
+         return false;
+      }
+      catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+      {
+         created = false;
+         return false;
+      }
+   }
+
    private static void TryDeleteQuietly(string path)
    {
       try
@@ -312,6 +361,12 @@ public sealed class AutoUnsealRootKeyProvider : IRootKeyProvider
       }
       catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
       {
+         // ignored
       }
    }
+
+   [DllImport("libc", EntryPoint = "link", SetLastError = true)]
+   private static extern int PosixLink(
+      [MarshalAs(UnmanagedType.LPUTF8Str)] string oldPath,
+      [MarshalAs(UnmanagedType.LPUTF8Str)] string newPath);
 }

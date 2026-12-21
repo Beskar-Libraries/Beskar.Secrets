@@ -23,21 +23,51 @@ internal static class KmsUriValidation
             paramName);
       }
 
+      if (!string.IsNullOrEmpty(uri.UserInfo))
+      {
+         throw new ArgumentException("KMS endpoint URI must not contain embedded user credentials.", paramName);
+      }
+
       if (!string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment))
       {
          throw new ArgumentException("KMS endpoint base URI must not contain a query string or fragment.", paramName);
       }
    }
 
+   internal static string ValidateAndEscapePathSegment(string value, string paramName)
+   {
+      ArgumentException.ThrowIfNullOrWhiteSpace(value, paramName);
+
+      if (value is "." or "..")
+      {
+         throw new ArgumentException("KMS path segment must not be a relative dot segment.", paramName);
+      }
+
+      for (var i = 0; i < value.Length; i++)
+      {
+         var ch = value[i];
+
+         if (ch is '/' or '\\' or '?' or '#' || char.IsControl(ch))
+         {
+            throw new ArgumentException("KMS path segment contains illegal path, query, fragment, or control characters.", paramName);
+         }
+      }
+
+      return Uri.EscapeDataString(value);
+   }
+
    internal static string NormalizeAndEscapeMountPath(string transitMount, string paramName)
    {
       ArgumentException.ThrowIfNullOrWhiteSpace(transitMount, paramName);
 
-      if (transitMount.Contains('?', StringComparison.Ordinal)
-         || transitMount.Contains('#', StringComparison.Ordinal)
-         || transitMount.Contains('\\', StringComparison.Ordinal))
+      for (var i = 0; i < transitMount.Length; i++)
       {
-         throw new ArgumentException("Vault transit mount path must not contain query, fragment, or backslash characters.", paramName);
+         var ch = transitMount[i];
+
+         if (ch is '?' or '#' or '\\' || char.IsControl(ch))
+         {
+            throw new ArgumentException("Vault transit mount path must not contain query, fragment, backslash, or control characters.", paramName);
+         }
       }
 
       var trimmed = transitMount.Trim('/');

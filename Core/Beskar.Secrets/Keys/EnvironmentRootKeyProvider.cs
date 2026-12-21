@@ -42,7 +42,7 @@ public sealed class EnvironmentRootKeyProvider : IRootKeyProvider
       try
       {
          Encoding.UTF8.GetBytes(value, utf8);
-         var decoded = CredentialFileRootKeyProvider.DecodeKeyBytes(utf8);
+         var decoded = CredentialFileRootKeyProvider.DecodeBase64KeyBytes(utf8);
 
          if (decoded.IsSuccess && _scrubAfterRead)
          {

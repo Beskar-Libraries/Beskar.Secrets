@@ -41,6 +41,11 @@ public static class KeyDerivation
       int iterations,
       Span<byte> destination)
    {
+      if (passphrase.IsEmpty)
+      {
+         throw new ArgumentException("Passphrase must not be empty.", nameof(passphrase));
+      }
+
       ArgumentOutOfRangeException.ThrowIfLessThan(iterations, 1_000);
 
       if (salt.IsEmpty)

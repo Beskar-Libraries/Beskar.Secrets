@@ -1,5 +1,6 @@
 using System.Diagnostics.Metrics;
 using System.Text;
+using Beskar.Secrets.Access;
 using Beskar.Secrets.Contracts.Enums;
 using Beskar.Secrets.Contracts.Interfaces;
 using Beskar.Secrets.Contracts.Models;
@@ -249,5 +250,71 @@ public sealed class VaultSecretKeyRingAndDiTests
       await Assert.That(enc.IsSuccess).IsTrue();
       await Assert.That(explicitSink.Snapshot().Any(static e => e.Action == SecretAuditAction.EnvelopeEncrypted)).IsTrue();
       await Assert.That(initialSink.Snapshot().Count).IsEqualTo(0);
+   }
+
+   [Test]
+   public async Task VaultSecretKeyRingCanRotateAfterEmergencyActiveKeyRevocation()
+   {
+      using var vault = new InMemorySecretVault();
+      using var ring = vault.AsKeyRing();
+
+      await Assert.That((await ring.CreateKeyAsync("keys/app")).IsSuccess).IsTrue();
+      await Assert.That((await ring.RotateKeyAsync("keys/app")).IsSuccess).IsTrue();
+      await Assert.That((await ring.RevokeKeyAsync("keys/app", 2, allowRevokeActive: true)).IsSuccess).IsTrue();
+
+      var recovered = await ring.RotateKeyAsync("keys/app");
+      await Assert.That(recovered.IsSuccess).IsTrue();
+      await Assert.That(recovered.Success.Version).IsEqualTo(3u);
+   }
+
+   [Test]
+   public async Task VaultSecretKeyRingRejectsFutureVersionRevocationBeforeDestroy()
+   {
+      using var vault = new InMemorySecretVault();
+      using var ring = vault.AsKeyRing();
+
+      await Assert.That((await ring.CreateKeyAsync("keys/app")).IsSuccess).IsTrue();
+
+      var futureRevoke = await ring.RevokeKeyAsync("keys/app", 2, allowRevokeActive: false);
+      await Assert.That(futureRevoke.Failed).IsTrue();
+      await Assert.That(futureRevoke.Error.Code).IsEqualTo(SecretErrorCode.KeyNotFound);
+   }
+
+   [Test]
+   public async Task ReadOnlyScopedVaultDecryptionEmitsZeroFalsePositiveAccessDeniedAudits()
+   {
+      var audit = new RecordingAuditSink();
+      using var root = new InMemorySecretVault(auditSink: audit);
+      await root.SetUtf8Async("keys/orders", "key-v1", SecretPutOptions.ForEncryptionKey());
+
+      using var rootRing = root.AsKeyRing();
+      var writerProtector = new EnvelopeProtector(rootRing);
+      var envelope = writerProtector.EncryptToArray("keys/orders", "order-payload"u8).Success!;
+
+      using var readOnlyScoped = root.CreateScoped("reader", [SecretPolicyRule.Allow("keys/**", SecretPermission.Read)], auditSink: audit);
+      using var scopedRing = readOnlyScoped.AsKeyRing();
+      var readerProtector = new EnvelopeProtector(scopedRing);
+
+      using var decrypted = readerProtector.DecryptToLease(envelope).Success!;
+      await Assert.That(decrypted.ExposeUtf8String()).IsEqualTo("order-payload");
+
+      var denials = audit.Snapshot().Where(static e => e.Action == SecretAuditAction.AccessDenied).ToList();
+      await Assert.That(denials.Count).IsEqualTo(0);
+   }
+
+   [Test]
+   public async Task VaultSecretKeyRingOptionalAlgorithmBindingSeparatesDerivedKeys()
+   {
+      using var vault = new InMemorySecretVault();
+      await vault.SetUtf8Async("shared/key", "same-underlying-material", SecretPutOptions.ForEncryptionKey());
+
+      using var aesBound = new VaultSecretKeyRing(vault, CipherAlgorithm.Aes256Gcm, KeyPurpose.EnvelopeEncryption, default, leaveOpen: true, bindAlgorithmInKeyDerivation: true);
+      using var chachaBound = new VaultSecretKeyRing(vault, CipherAlgorithm.ChaCha20Poly1305, KeyPurpose.EnvelopeEncryption, default, leaveOpen: true, bindAlgorithmInKeyDerivation: true);
+
+      var aesKey = new byte[32];
+      var chachaKey = new byte[32];
+      await Assert.That(aesBound.ExportPrimaryKey("shared/key", KeyPurpose.EnvelopeEncryption, aesKey).IsSuccess).IsTrue();
+      await Assert.That(chachaBound.ExportPrimaryKey("shared/key", KeyPurpose.EnvelopeEncryption, chachaKey).IsSuccess).IsTrue();
+      await Assert.That(aesKey.SequenceEqual(chachaKey)).IsFalse();
    }
 }

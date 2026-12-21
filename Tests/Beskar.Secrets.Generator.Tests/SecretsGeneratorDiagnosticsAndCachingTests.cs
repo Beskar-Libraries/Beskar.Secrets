@@ -369,6 +369,17 @@ public sealed class SecretsGeneratorDiagnosticsAndCachingTests
    [Arguments("BSKSEC008", "namespace InvalidEdge; [SecretSection(\"opt\")] public sealed partial class OptionalNonNull { [SecretProperty(\"a\", Required = false)] public SecretLease A { get; private set; } = null!; }")]
    [Arguments("BSKSEC009", "namespace InvalidEdge; [SecretSection(\"file\")] file sealed partial class FileScopedSecrets { [SecretProperty(\"a\")] public SecretLease A { get; private set; } = null!; }")]
    [Arguments("BSKSEC009", "namespace InvalidEdge; file partial class FileOuter { [SecretSection(\"file\")] public sealed partial class Inner { [SecretProperty(\"a\")] public SecretLease A { get; private set; } = null!; } }")]
+   [Arguments("BSKSEC010", "namespace InvalidEdge; [SecretSection(\"p\")] public sealed partial class DoubleSlashProp { [SecretProperty(\"a//b\")] public SecretLease A { get; private set; } = null!; }")]
+   [Arguments("BSKSEC010", "namespace InvalidEdge; [SecretSection(\"p\")] public sealed partial class WhitespaceSegProp { [SecretProperty(\"a/   /b\")] public SecretLease A { get; private set; } = null!; }")]
+   [Arguments("BSKSEC010", "namespace InvalidEdge; [SecretSection(\"p//q\")] public sealed partial class DoubleSlashPrefix { [SecretProperty(\"a\")] public SecretLease A { get; private set; } = null!; }")]
+   [Arguments("BSKSEC011", "namespace InvalidEdge; [SecretSection(\"p\")] public sealed partial class RequiredNonSecretProp { public required string Env { get; init; } [SecretProperty(\"a\")] public SecretLease A { get; private set; } = null!; }")]
+   [Arguments("BSKSEC011", "namespace InvalidEdge; [SecretSection(\"p\")] public sealed partial class RequiredNonSecretField { public required string Env; [SecretProperty(\"a\")] public SecretLease A { get; private set; } = null!; }")]
+   [Arguments("BSKSEC012", "namespace InvalidEdge; [SecretSection(\"p\")] public sealed partial class CustomToString { public override string ToString() => \"x\"; [SecretProperty(\"a\")] public SecretLease A { get; private set; } = null!; }")]
+   [Arguments("BSKSEC012", "namespace InvalidEdge; [SecretSection(\"p\")] public sealed partial class CustomDispose { public void Dispose() { } [SecretProperty(\"a\")] public SecretLease A { get; private set; } = null!; }")]
+   [Arguments("BSKSEC012", "namespace InvalidEdge; [SecretSection(\"p\")] public sealed partial class CustomIsDisposed { public bool IsDisposed => false; [SecretProperty(\"a\")] public SecretLease A { get; private set; } = null!; }")]
+   [Arguments("BSKSEC012", "namespace InvalidEdge; [SecretSection(\"p\")] public sealed partial class CustomSecretPaths { public static int SecretPaths => 0; [SecretProperty(\"a\")] public SecretLease A { get; private set; } = null!; }")]
+   [Arguments("BSKSEC012", "namespace InvalidEdge; public class SealedToStringBase { public sealed override string ToString() => \"base\"; } [SecretSection(\"p\")] public sealed partial class DerivedFromSealedToString : SealedToStringBase { [SecretProperty(\"a\")] public SecretLease A { get; private set; } = null!; }")]
+   [Arguments("BSKSEC007", "namespace InvalidEdge; [SecretSection(\"p\")] public sealed partial class AmbiguousOptionalCtors { public AmbiguousOptionalCtors(int a = 1) { _ = a; } public AmbiguousOptionalCtors(string b = \"\") { _ = b; } [SecretProperty(\"a\")] public SecretLease A { get; private set; } = null!; }")]
    public async Task GeneratorEmitsDiagnosticsForFileLocalSectionAndNonNullableOptionalProperty(
       string expectedDiagnosticId,
       string declaration)
@@ -386,6 +397,84 @@ public sealed class SecretsGeneratorDiagnosticsAndCachingTests
 
       await Assert.That(runResult.Diagnostics.Any(d => d.Id == expectedDiagnosticId && d.Severity == DiagnosticSeverity.Error)).IsTrue();
       await Assert.That(runResult.GeneratedTrees.Length).IsEqualTo(0);
+   }
+
+   [Test]
+   public async Task GenericAndUnderscoreEnclosingTypesNeverCollideOnHintNamesAndTrimWhitespaceInsideSlashes()
+   {
+      var source = """
+         using System.Diagnostics.CodeAnalysis;
+         using Beskar.Secrets.Contracts.Attributes;
+         using Beskar.Secrets.Contracts.Primitives;
+
+         namespace CollisionCheck;
+
+         public partial class Outer_1
+         {
+            [SecretSection("/ payments /")]
+            public sealed partial class Section
+            {
+               [SecretProperty("/ stripe /")]
+               public SecretLease Stripe { get; private set; } = null!;
+            }
+         }
+
+         public partial class Outer<T>
+         {
+            [SecretSection("orders")]
+            public sealed partial class Section
+            {
+               public string Tag { get; init; }
+
+               [SetsRequiredMembers]
+               public Section()
+               {
+                  Tag = "ok";
+                  RequiredInitializedByCtor = "ok";
+               }
+
+               public Section(int extra = 0)
+               {
+                  Tag = extra.ToString();
+                  RequiredInitializedByCtor = "ok";
+               }
+
+               public required string RequiredInitializedByCtor { get; init; }
+
+               [SecretProperty("signing")]
+               public SecretLease Signing { get; private set; } = null!;
+            }
+         }
+         """;
+
+      var tree1 = CSharpSyntaxTree.ParseText(source, path: "Collisions.cs");
+      var tree2 = CSharpSyntaxTree.ParseText(source + "\n", path: "Collisions.cs");
+      var compilation1 = CreateCompilation([tree1]);
+      var generator = new SecretsGenerator();
+
+      GeneratorDriver driver = CSharpGeneratorDriver.Create(
+         [generator.AsSourceGenerator()],
+         driverOptions: new GeneratorDriverOptions(default, trackIncrementalGeneratorSteps: true));
+
+      driver = driver.RunGeneratorsAndUpdateCompilation(compilation1, out var updatedCompilation, out var genDiagnostics);
+      var compileDiagnostics = updatedCompilation.GetDiagnostics().Where(static d => d.Severity >= DiagnosticSeverity.Warning).ToList();
+
+      await Assert.That(genDiagnostics.Length).IsEqualTo(0);
+      await Assert.That(compileDiagnostics.Count).IsEqualTo(0);
+
+      var run1 = driver.GetRunResult().Results[0];
+      await Assert.That(run1.GeneratedSources.Length).IsEqualTo(2);
+      await Assert.That(run1.GeneratedSources[0].HintName).IsNotEqualTo(run1.GeneratedSources[1].HintName);
+
+      var outer1Source = run1.GeneratedSources.Single(static s => s.HintName.Contains("Outer_1", StringComparison.Ordinal)).SourceText.ToString();
+      await Assert.That(outer1Source.Contains("\"payments/stripe\"", StringComparison.Ordinal)).IsTrue();
+
+      var compilation2 = compilation1.ReplaceSyntaxTree(tree1, tree2);
+      driver = driver.RunGenerators(compilation2);
+      var run2 = driver.GetRunResult().Results[0];
+      var cachedSteps = run2.TrackedSteps["SecretSections"].SelectMany(static s => s.Outputs).ToList();
+      await Assert.That(cachedSteps.Count).IsEqualTo(2);
+      await Assert.That(cachedSteps.All(static o => o.Reason is IncrementalStepRunReason.Cached or IncrementalStepRunReason.Unchanged)).IsTrue();
    }
 
    private static void AssertNoForbiddenPipelineObjects(object? value, HashSet<object> visited)

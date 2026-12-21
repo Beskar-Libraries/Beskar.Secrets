@@ -83,11 +83,18 @@ public sealed class CredentialFileRootKeyProvider : IRootKeyProvider
          return new(SecretLease.CopyFrom(raw));
       }
 
+      return DecodeBase64KeyBytes(raw, "Bootstrap root key must be 32 raw bytes or a 32-byte Base64/Base64Url string.");
+   }
+
+   internal static Result<SecretLease, SecretError> DecodeBase64KeyBytes(
+      ReadOnlySpan<byte> raw,
+      string errorMessage = "Environment bootstrap root key must be a 32-byte Base64 or Base64Url string.")
+   {
       var trimmed = TrimAsciiWhitespace(raw);
 
-      if (trimmed.Length == AeadCipher.KeySizeBytes)
+      if (trimmed.IsEmpty)
       {
-         return new(SecretLease.CopyFrom(trimmed));
+         return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, errorMessage));
       }
 
       Span<byte> decoded = stackalloc byte[64];
@@ -106,7 +113,7 @@ public sealed class CredentialFileRootKeyProvider : IRootKeyProvider
             return new(SecretLease.CopyFrom(decoded[..written]));
          }
 
-         return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Bootstrap root key must be 32 raw bytes or a 32-byte Base64/Base64Url string."));
+         return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, errorMessage));
       }
       finally
       {

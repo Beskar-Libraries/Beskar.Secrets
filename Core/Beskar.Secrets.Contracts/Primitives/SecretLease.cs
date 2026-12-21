@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Serialization;
@@ -15,6 +17,9 @@ namespace Beskar.Secrets.Contracts.Primitives;
 [JsonConverter(typeof(SecretLeaseJsonConverter))]
 public sealed class SecretLease : IDisposable
 {
+   private static readonly Lock EqualTieBreakerGate = new();
+
+   private readonly Lock _gate = new();
    private MemoryOwner<byte> _owner;
    private int _disposed;
 
@@ -79,72 +84,160 @@ public sealed class SecretLease : IDisposable
       return new SecretLease(owner);
    }
 
-   /// <summary>Returns a read-only span over the leased secret bytes.</summary>
+   /// <summary>
+   /// Returns a read-only span over the leased secret bytes.
+   /// Callers must ensure this lease is not disposed concurrently while the returned span is in use;
+   /// prefer <see cref="UseSpan{TState}"/> or <see cref="TryCopyTo"/> when sharing across threads.
+   /// </summary>
    public ReadOnlySpan<byte> AsSpan()
    {
-      ThrowIfDisposed();
-      return _owner.Span;
+      lock (_gate)
+      {
+         ThrowIfDisposed();
+         return _owner.Span;
+      }
+   }
+
+   /// <summary>Executes <paramref name="action"/> with a read-only span while holding the disposal gate and rooting this lease against premature GC finalization.</summary>
+   public void UseSpan<TState>(TState state, ReadOnlySpanAction<byte, TState> action)
+   {
+      ArgumentNullException.ThrowIfNull(action);
+
+      lock (_gate)
+      {
+         ThrowIfDisposed();
+         action(_owner.Span, state);
+      }
+
+      GC.KeepAlive(this);
    }
 
    /// <summary>Returns a read-only memory view over the leased secret bytes.</summary>
    public ReadOnlyMemory<byte> AsMemory()
    {
-      ThrowIfDisposed();
-      return _owner.Memory;
+      lock (_gate)
+      {
+         ThrowIfDisposed();
+         return _owner.Memory;
+      }
    }
 
    /// <summary>Returns a stack-scoped <see cref="SecretBytes"/> view over the leased bytes.</summary>
    public SecretBytes AsSecretBytes()
    {
-      ThrowIfDisposed();
-      return new SecretBytes(_owner.Span);
+      lock (_gate)
+      {
+         ThrowIfDisposed();
+         return new SecretBytes(_owner.Span);
+      }
    }
 
    /// <summary>Attempts to copy the leased bytes into <paramref name="destination"/> without allocating.</summary>
    public bool TryCopyTo(Span<byte> destination, out int bytesWritten)
    {
-      ThrowIfDisposed();
-
-      var span = _owner.Span;
-
-      if (destination.Length < span.Length)
+      lock (_gate)
       {
-         bytesWritten = 0;
-         return false;
-      }
+         ThrowIfDisposed();
 
-      span.CopyTo(destination);
-      bytesWritten = span.Length;
-      return true;
+         var span = _owner.Span;
+
+         if (destination.Length < span.Length)
+         {
+            bytesWritten = 0;
+            return false;
+         }
+
+         span.CopyTo(destination);
+         bytesWritten = span.Length;
+         return true;
+      }
    }
 
    /// <summary>Creates an independent disposable copy of this lease.</summary>
    public SecretLease Clone()
    {
-      ThrowIfDisposed();
-      return CopyFrom(_owner.Span);
+      lock (_gate)
+      {
+         ThrowIfDisposed();
+         return CopyFrom(_owner.Span);
+      }
    }
 
    /// <summary>Decodes the leased secret bytes as a UTF-8 string. Prefer <see cref="AsSpan"/> on hot paths.</summary>
    public string ExposeUtf8String()
    {
-      ThrowIfDisposed();
-      return Encoding.UTF8.GetString(_owner.Span);
+      lock (_gate)
+      {
+         ThrowIfDisposed();
+         return Encoding.UTF8.GetString(_owner.Span);
+      }
    }
 
    /// <summary>Performs a constant-time equality check against another byte span.</summary>
    public bool FixedTimeEquals(ReadOnlySpan<byte> other)
    {
-      ThrowIfDisposed();
-      return CryptographicOperations.FixedTimeEquals(_owner.Span, other);
+      lock (_gate)
+      {
+         ThrowIfDisposed();
+         return CryptographicOperations.FixedTimeEquals(_owner.Span, other);
+      }
    }
 
    /// <summary>Performs a constant-time equality check against another <see cref="SecretLease"/>.</summary>
    public bool FixedTimeEquals(SecretLease other)
    {
       ArgumentNullException.ThrowIfNull(other);
-      ThrowIfDisposed();
-      return CryptographicOperations.FixedTimeEquals(_owner.Span, other.AsSpan());
+
+      if (ReferenceEquals(this, other))
+      {
+         lock (_gate)
+         {
+            ThrowIfDisposed();
+            return true;
+         }
+      }
+
+      var thisHash = RuntimeHelpers.GetHashCode(this);
+      var otherHash = RuntimeHelpers.GetHashCode(other);
+
+      if (thisHash < otherHash)
+      {
+         lock (_gate)
+         {
+            lock (other._gate)
+            {
+               ThrowIfDisposed();
+               other.ThrowIfDisposed();
+               return CryptographicOperations.FixedTimeEquals(_owner.Span, other._owner.Span);
+            }
+         }
+      }
+
+      if (thisHash > otherHash)
+      {
+         lock (other._gate)
+         {
+            lock (_gate)
+            {
+               ThrowIfDisposed();
+               other.ThrowIfDisposed();
+               return CryptographicOperations.FixedTimeEquals(_owner.Span, other._owner.Span);
+            }
+         }
+      }
+
+      lock (EqualTieBreakerGate)
+      {
+         lock (_gate)
+         {
+            lock (other._gate)
+            {
+               ThrowIfDisposed();
+               other.ThrowIfDisposed();
+               return CryptographicOperations.FixedTimeEquals(_owner.Span, other._owner.Span);
+            }
+         }
+      }
    }
 
    /// <summary>Always returns a redacted placeholder to prevent accidental logging leaks.</summary>
@@ -164,14 +257,17 @@ public sealed class SecretLease : IDisposable
          return;
       }
 
-      if (_owner.Length > 0)
+      lock (_gate)
       {
-         CryptographicOperations.ZeroMemory(_owner.Span);
-      }
+         if (_owner.Length > 0)
+         {
+            CryptographicOperations.ZeroMemory(_owner.Span);
+         }
 
-      if (disposing || !Environment.HasShutdownStarted)
-      {
-         _owner.Dispose();
+         if (disposing || !Environment.HasShutdownStarted)
+         {
+            _owner.Dispose();
+         }
       }
    }
 

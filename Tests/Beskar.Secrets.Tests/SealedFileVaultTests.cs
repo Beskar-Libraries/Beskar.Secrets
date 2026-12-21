@@ -346,8 +346,9 @@ public sealed class SealedFileVaultTests
             await Assert.That(vault.RotatePassphrase("good-pass-2").IsSuccess).IsTrue();
             await Assert.That(vault.Generation).IsEqualTo(3ul);
 
-            await Assert.That(vault.UnsealWithPassphrase("wrong-pass").IsSuccess).IsTrue();
-            await Assert.That(vault.UnsealWithPassphrase("wrong-pass").IsSuccess).IsTrue();
+            await Assert.That(vault.UnsealWithPassphrase("wrong-pass").Error.Code).IsEqualTo(SecretErrorCode.InvalidUnsealKey);
+            await Assert.That(vault.UnsealWithPassphrase("wrong-pass").Error.Code).IsEqualTo(SecretErrorCode.InvalidUnsealKey);
+            await Assert.That(vault.UnsealWithPassphrase("good-pass-2").IsSuccess).IsTrue();
             await Assert.That(vault.IsSealed).IsFalse();
 
             vault.Seal();
@@ -499,6 +500,186 @@ public sealed class SealedFileVaultTests
       }
       finally
       {
+         if (Directory.Exists(dir))
+         {
+            Directory.Delete(dir, recursive: true);
+         }
+      }
+   }
+
+   [Test]
+   public async Task SealedFileVaultConstructorValidatesOptionsAndCapsAcceptedHeaderIterations()
+   {
+      var dir = Path.Combine(Path.GetTempPath(), $"bsk-opts-{Guid.NewGuid():N}");
+      Directory.CreateDirectory(dir);
+      var path = Path.Combine(dir, "opts.bskv");
+
+      try
+      {
+         await Assert.That(() => new SealedFileVault(new SealedFileVaultOptions { FilePath = path, TimeProvider = null! })).Throws<ArgumentNullException>();
+         await Assert.That(() => new SealedFileVault(new SealedFileVaultOptions { FilePath = path, AuditSink = null! })).Throws<ArgumentNullException>();
+         await Assert.That(() => new SealedFileVault(new SealedFileVaultOptions { FilePath = path, MaxFailedUnsealAttempts = -1 })).Throws<ArgumentOutOfRangeException>();
+         await Assert.That(() => new SealedFileVault(new SealedFileVaultOptions { FilePath = path, MaxFailedUnsealAttempts = 3, UnsealLockoutDuration = TimeSpan.Zero })).Throws<ArgumentOutOfRangeException>();
+         await Assert.That(() => new SealedFileVault(new SealedFileVaultOptions { FilePath = path, MaxFailedUnsealAttempts = 3, UnsealLockoutDuration = TimeSpan.FromSeconds(-5) })).Throws<ArgumentOutOfRangeException>();
+         await Assert.That(() => new SealedFileVault(new SealedFileVaultOptions { FilePath = path, MaxAcceptedPassphraseIterations = 500 })).Throws<ArgumentOutOfRangeException>();
+         await Assert.That(() => KeyDerivation.DeriveKeyFromPassphrase([], new byte[16], 1_000, new byte[32])).Throws<ArgumentException>();
+
+         using (var init = new SealedFileVault(new SealedFileVaultOptions { FilePath = path, PassphraseIterations = 5_000 }))
+         {
+            await Assert.That(init.InitializeWithPassphrase("pass-ok").IsSuccess).IsTrue();
+         }
+
+         using (var strict = new SealedFileVault(new SealedFileVaultOptions { FilePath = path, PassphraseIterations = 1_000, MaxAcceptedPassphraseIterations = 2_000 }))
+         {
+            var tooHigh = strict.UnsealWithPassphrase("pass-ok");
+            await Assert.That(tooHigh.Failed).IsTrue();
+            await Assert.That(tooHigh.Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+         }
+      }
+      finally
+      {
+         if (Directory.Exists(dir))
+         {
+            Directory.Delete(dir, recursive: true);
+         }
+      }
+   }
+
+   [Test]
+   public async Task SealedFileVaultRolledBackPersistenceFailureEmitsZeroFalsePositiveSuccessAudits()
+   {
+      var dir = Path.Combine(Path.GetTempPath(), $"bsk-rollback-audit-{Guid.NewGuid():N}");
+      Directory.CreateDirectory(dir);
+      var path = Path.Combine(dir, "vault.bskv");
+
+      try
+      {
+         var audit = new RecordingAuditSink();
+         using var vault = new SealedFileVault(new SealedFileVaultOptions
+         {
+            FilePath = path,
+            PassphraseIterations = 1_000,
+            AuditSink = audit
+         });
+
+         await Assert.That(vault.InitializeWithPassphrase("pass-1").IsSuccess).IsTrue();
+         await Assert.That((await vault.SetUtf8Async("ok/secret", "v1")).IsSuccess).IsTrue();
+
+         using (var exclusiveLock = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+         {
+            var failedWrite = await vault.SetUtf8Async("rolled-back/secret", "v2");
+            await Assert.That(failedWrite.Failed).IsTrue();
+            await Assert.That(failedWrite.Error.Code).IsEqualTo(SecretErrorCode.StorageFailure);
+
+            var failedKey = vault.KeyRing.CreateKey("rolled-back-key");
+            await Assert.That(failedKey.Failed).IsTrue();
+            await Assert.That(failedKey.Error.Code).IsEqualTo(SecretErrorCode.StorageFailure);
+         }
+
+         var events = audit.Snapshot();
+         await Assert.That(events.Any(static e => e.Target == "rolled-back/secret" && e.Succeeded)).IsFalse();
+         await Assert.That(events.Any(static e => e.Target == "rolled-back-key" && e.Succeeded)).IsFalse();
+         await Assert.That((await vault.GetAsync("rolled-back/secret")).Error.Code).IsEqualTo(SecretErrorCode.NotFound);
+      }
+      finally
+      {
+         if (Directory.Exists(dir))
+         {
+            Directory.Delete(dir, recursive: true);
+         }
+      }
+   }
+
+   [Test]
+   public async Task ShamirStagingRejectsForgedShareCommitmentAndMasterKeyVerifiesAlreadyUnsealedCredential()
+   {
+      var dir = Path.Combine(Path.GetTempPath(), $"bsk-shamir-commit-{Guid.NewGuid():N}");
+      Directory.CreateDirectory(dir);
+      var shamirPath = Path.Combine(dir, "shamir.bskv");
+      var mkPath = Path.Combine(dir, "mk.bskv");
+      SecretLease[]? realShares = null;
+
+      try
+      {
+         using (var init = new SealedFileVault(new SealedFileVaultOptions { FilePath = shamirPath }))
+         {
+            realShares = init.InitializeWithShamir(5, 3).Success!;
+         }
+
+         var forgedBytes = realShares[1].AsSpan().ToArray();
+         forgedBytes[^1] ^= 0xFF;
+         using var forgedShare = SecretLease.CopyFrom(forgedBytes);
+
+         using (var reopened = new SealedFileVault(new SealedFileVaultOptions { FilePath = shamirPath, MaxFailedUnsealAttempts = 2 }))
+         {
+            await Assert.That(reopened.SubmitUnsealShare(realShares[0]).Success.SubmittedShares).IsEqualTo(1);
+            var forgedRes = reopened.SubmitUnsealShare(forgedShare);
+            await Assert.That(forgedRes.Failed).IsTrue();
+            await Assert.That(forgedRes.Error.Code).IsEqualTo(SecretErrorCode.InvalidUnsealKey);
+
+            await Assert.That(reopened.SubmitUnsealShare(realShares[1]).Success.SubmittedShares).IsEqualTo(2);
+            await Assert.That(reopened.SubmitUnsealShare(realShares[2]).Success.IsUnsealed).IsTrue();
+         }
+
+         var masterKey = new byte[32];
+         var wrongKey = new byte[32];
+         RandomNumberGenerator.Fill(masterKey);
+         RandomNumberGenerator.Fill(wrongKey);
+
+         using (var mkVault = new SealedFileVault(new SealedFileVaultOptions { FilePath = mkPath, MaxFailedUnsealAttempts = 1 }))
+         {
+            await Assert.That(mkVault.InitializeWithMasterKey(masterKey).IsSuccess).IsTrue();
+            await Assert.That(mkVault.UnsealWithMasterKey(wrongKey).Error.Code).IsEqualTo(SecretErrorCode.InvalidUnsealKey);
+            await Assert.That(mkVault.UnsealWithMasterKey(masterKey).IsSuccess).IsTrue();
+            await Assert.That(mkVault.IsSealed).IsFalse();
+         }
+      }
+      finally
+      {
+         if (realShares is not null)
+         {
+            foreach (var s in realShares)
+            {
+               s.Dispose();
+            }
+         }
+
+         if (Directory.Exists(dir))
+         {
+            Directory.Delete(dir, recursive: true);
+         }
+      }
+   }
+
+   [Test]
+   public async Task EnvironmentRootKeyProviderRejectsRaw32CharAsciiAndCredentialFileRejectsPaddedRawBytes()
+   {
+      var dir = Path.Combine(Path.GetTempPath(), $"bsk-strict-root-{Guid.NewGuid():N}");
+      Directory.CreateDirectory(dir);
+      var envName = $"BSK_STRICT_ENV_{Guid.NewGuid():N}";
+
+      try
+      {
+         Environment.SetEnvironmentVariable(envName, "not-base64-just-32-ascii-chars!!");
+         var envProvider = new EnvironmentRootKeyProvider(envName, scrubAfterRead: false);
+         var envRes = await envProvider.LoadRootKeyAsync();
+         await Assert.That(envRes.Failed).IsTrue();
+         await Assert.That(envRes.Error.Code).IsEqualTo(SecretErrorCode.InvalidUnsealKey);
+
+         var paddedRawPath = Path.Combine(dir, "padded-raw.key");
+         var paddedBytes = new byte[33];
+         RandomNumberGenerator.Fill(paddedBytes);
+         paddedBytes[32] = (byte)'\n';
+         await File.WriteAllBytesAsync(paddedRawPath, paddedBytes);
+
+         var fileRes = await new CredentialFileRootKeyProvider(paddedRawPath).LoadRootKeyAsync();
+         await Assert.That(fileRes.Failed).IsTrue();
+         await Assert.That(fileRes.Error.Code).IsEqualTo(SecretErrorCode.InvalidUnsealKey);
+      }
+      finally
+      {
+         Environment.SetEnvironmentVariable(envName, null);
+
          if (Directory.Exists(dir))
          {
             Directory.Delete(dir, recursive: true);

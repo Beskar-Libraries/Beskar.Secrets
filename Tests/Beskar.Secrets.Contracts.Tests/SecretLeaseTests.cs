@@ -209,6 +209,26 @@ public sealed class SecretLeaseTests
       await Assert.That(backing.Array[backing.Offset + backing.Count - 1]).IsEqualTo((byte)0);
    }
 
+   [Test]
+   public async Task UseSpanAndFixedTimeEqualsSynchronizeAccessAndRejectDisposedLeases()
+   {
+      using var a = SecretLease.FromUtf8("secret-alpha");
+      using var b = SecretLease.FromUtf8("secret-alpha");
+
+      var extracted = new byte[a.Length];
+      a.UseSpan(extracted, static (span, dest) => span.CopyTo(dest));
+
+      await Assert.That(Encoding.UTF8.GetString(extracted)).IsEqualTo("secret-alpha");
+      await Assert.That(a.FixedTimeEquals(a)).IsTrue();
+      await Assert.That(a.FixedTimeEquals(b)).IsTrue();
+      await Assert.That(b.FixedTimeEquals(a)).IsTrue();
+
+      a.Dispose();
+      await Assert.That(() => a.UseSpan(0, static (_, _) => { })).Throws<ObjectDisposedException>();
+      await Assert.That(() => a.FixedTimeEquals(b)).Throws<ObjectDisposedException>();
+      await Assert.That(() => b.FixedTimeEquals(a)).Throws<ObjectDisposedException>();
+   }
+
    [MethodImpl(MethodImplOptions.NoInlining)]
    private static ArraySegment<byte> CreateUnreferencedLeaseAndCaptureBackingBuffer(out WeakReference weakRef)
    {

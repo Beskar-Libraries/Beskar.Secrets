@@ -19,6 +19,7 @@ public sealed unsafe class WindowsDpapiKeyWrappingProvider : IKeyWrappingProvide
 {
    private const uint CryptProtectUiForbidden = 0x01;
    private const uint CryptProtectLocalMachine = 0x04;
+   private static ReadOnlySpan<byte> ScopeEntropyPrefix => "BSK-DPAPI-v1:"u8;
 
    private readonly Lock _disposeGate = new();
    private readonly DpapiScope _scope;
@@ -32,6 +33,18 @@ public sealed unsafe class WindowsDpapiKeyWrappingProvider : IKeyWrappingProvide
    public WindowsDpapiKeyWrappingProvider(
       DpapiScope scope = DpapiScope.CurrentUser,
       ReadOnlySpan<byte> optionalEntropy = default)
+      : this(scope, optionalEntropy, bindScopeToEntropy: true)
+   {
+   }
+
+   /// <summary>Initializes a new <see cref="WindowsDpapiKeyWrappingProvider"/> with explicit control over scope-bound entropy isolation.</summary>
+   /// <param name="scope">DPAPI user or machine protection scope.</param>
+   /// <param name="optionalEntropy">Optional additional secret entropy bound into DPAPI wrap and unwrap operations.</param>
+   /// <param name="bindScopeToEntropy">When <see langword="true"/> (default), binds <paramref name="scope"/> into DPAPI entropy so <see cref="DpapiScope.CurrentUser"/> and <see cref="DpapiScope.LocalMachine"/> blobs cannot cross-unwrap.</param>
+   public WindowsDpapiKeyWrappingProvider(
+      DpapiScope scope,
+      ReadOnlySpan<byte> optionalEntropy,
+      bool bindScopeToEntropy)
    {
       if (!scope.IsFastDefined())
       {
@@ -39,8 +52,35 @@ public sealed unsafe class WindowsDpapiKeyWrappingProvider : IKeyWrappingProvide
       }
 
       _scope = scope;
-      _entropyLength = optionalEntropy.Length;
-      _entropy = optionalEntropy.IsEmpty ? null : PinnedSecretBuffer.CopyFrom(optionalEntropy, attemptOsLock: true);
+
+      if (!bindScopeToEntropy)
+      {
+         _entropyLength = optionalEntropy.Length;
+         _entropy = optionalEntropy.IsEmpty ? null : PinnedSecretBuffer.CopyFrom(optionalEntropy, attemptOsLock: true);
+         return;
+      }
+
+      var effectiveLength = checked(ScopeEntropyPrefix.Length + 1 + optionalEntropy.Length);
+      using var owner = effectiveLength > 256 ? new SpanOwner<byte>(effectiveLength, clearArray: true) : default;
+      var effective = effectiveLength <= 256 ? stackalloc byte[effectiveLength] : owner.Span;
+
+      try
+      {
+         ScopeEntropyPrefix.CopyTo(effective);
+         effective[ScopeEntropyPrefix.Length] = (byte)scope;
+
+         if (!optionalEntropy.IsEmpty)
+         {
+            optionalEntropy.CopyTo(effective[(ScopeEntropyPrefix.Length + 1)..]);
+         }
+
+         _entropyLength = effectiveLength;
+         _entropy = PinnedSecretBuffer.CopyFrom(effective, attemptOsLock: true);
+      }
+      finally
+      {
+         CryptographicOperations.ZeroMemory(effective);
+      }
    }
 
    /// <inheritdoc />
@@ -185,7 +225,11 @@ public sealed unsafe class WindowsDpapiKeyWrappingProvider : IKeyWrappingProvide
 
          if (outputBlob.Data != null)
          {
-            CryptographicOperations.ZeroMemory(new Span<byte>(outputBlob.Data, outputBlob.Size));
+            if (outputBlob.Size > 0)
+            {
+               CryptographicOperations.ZeroMemory(new Span<byte>(outputBlob.Data, outputBlob.Size));
+            }
+
             LocalFree(outputBlob.Data);
          }
       }

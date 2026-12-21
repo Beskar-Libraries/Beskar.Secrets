@@ -11,9 +11,7 @@ internal static unsafe class FileHardening
    private const uint DaclSecurityInformation = 0x00000004;
    private const uint ProtectedDaclSecurityInformation = 0x80000000;
 
-   private static readonly Lock SidGate = new();
-   private static bool _sidResolved;
-   private static string? _currentUserSid;
+   private static readonly Lazy<string?> CurrentUserSid = new(QueryCurrentWindowsUserSid, LazyThreadSafetyMode.ExecutionAndPublication);
 
    internal static void ApplyOwnerOnlyPermissions(string path)
    {
@@ -34,6 +32,7 @@ internal static unsafe class FileHardening
       }
       catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
       {
+         // ignored
       }
    }
 
@@ -71,6 +70,7 @@ internal static unsafe class FileHardening
       }
       catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
       {
+         // ignored
       }
    }
 
@@ -125,24 +125,7 @@ internal static unsafe class FileHardening
    }
 
    private static string? GetCurrentWindowsUserSid()
-   {
-      if (_sidResolved)
-      {
-         return _currentUserSid;
-      }
-
-      lock (SidGate)
-      {
-         if (_sidResolved)
-         {
-            return _currentUserSid;
-         }
-
-         _currentUserSid = QueryCurrentWindowsUserSid();
-         _sidResolved = true;
-         return _currentUserSid;
-      }
-   }
+      => CurrentUserSid.Value;
 
    private static string? QueryCurrentWindowsUserSid()
    {

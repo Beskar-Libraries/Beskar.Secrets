@@ -467,6 +467,120 @@ public sealed class KeyProvidersTests
       }
    }
 
+   [Test]
+   public async Task KmsProtocolsRejectUserInfoDotSegmentTraversalAndIllegalPathChars()
+   {
+      await Assert.That(() => new VaultTransitKmsProtocol(new Uri("https://user:pass@vault.internal:8200"), "k")).Throws<ArgumentException>();
+      await Assert.That(() => new AzureKeyVaultKmsProtocol(new Uri("https://user:pass@beskar.vault.azure.net"), "k", "v1")).Throws<ArgumentException>();
+      await Assert.That(() => new AwsKmsRestProtocol(new Uri("https://user:pass@kms.us-east-1.amazonaws.com"), "alias/k")).Throws<ArgumentException>();
+
+      await Assert.That(() => new VaultTransitKmsProtocol(new Uri("https://vault.internal:8200"), ".")).Throws<ArgumentException>();
+      await Assert.That(() => new VaultTransitKmsProtocol(new Uri("https://vault.internal:8200"), "..")).Throws<ArgumentException>();
+      await Assert.That(() => new VaultTransitKmsProtocol(new Uri("https://vault.internal:8200"), "a/b")).Throws<ArgumentException>();
+      await Assert.That(() => new VaultTransitKmsProtocol(new Uri("https://vault.internal:8200"), "a\\b")).Throws<ArgumentException>();
+      await Assert.That(() => new VaultTransitKmsProtocol(new Uri("https://vault.internal:8200"), "a?x=1")).Throws<ArgumentException>();
+      await Assert.That(() => new VaultTransitKmsProtocol(new Uri("https://vault.internal:8200"), "a#frag")).Throws<ArgumentException>();
+      await Assert.That(() => new VaultTransitKmsProtocol(new Uri("https://vault.internal:8200"), "a\nb")).Throws<ArgumentException>();
+
+      await Assert.That(() => new AzureKeyVaultKmsProtocol(new Uri("https://beskar.vault.azure.net"), "..", "v1")).Throws<ArgumentException>();
+      await Assert.That(() => new AzureKeyVaultKmsProtocol(new Uri("https://beskar.vault.azure.net"), "mykey", "..")).Throws<ArgumentException>();
+      await Assert.That(() => new AzureKeyVaultKmsProtocol(new Uri("https://beskar.vault.azure.net"), "mykey", ".")).Throws<ArgumentException>();
+      await Assert.That(() => new AzureKeyVaultKmsProtocol(new Uri("https://beskar.vault.azure.net"), "my/key", "v1")).Throws<ArgumentException>();
+      await Assert.That(() => new AzureKeyVaultKmsProtocol(new Uri("https://beskar.vault.azure.net"), "mykey", "v1?extra=1")).Throws<ArgumentException>();
+   }
+
+   [Test]
+   public async Task HttpKmsProviderFailsClosedOnRedirectsAndAuthDelegateExceptionsAndInvalidUtf8Unwrap()
+   {
+      using var hardened = HttpKmsKeyWrappingProvider.CreateHardenedHttpHandler();
+      await Assert.That(hardened.AllowAutoRedirect).IsFalse();
+
+      var protocol = new VaultTransitKmsProtocol(new Uri("https://vault.internal:8200"), "root-kek");
+
+      using var redirectHandler = new RedirectSimulatingHandler(new Uri("https://evil.attacker.invalid/steal"));
+      using var redirectClient = new HttpClient(redirectHandler);
+      var redirectProvider = new HttpKmsKeyWrappingProvider(redirectClient, protocol);
+
+      var wrapRedirect = await redirectProvider.WrapKeyAsync(new byte[32]);
+      await Assert.That(wrapRedirect.Failed).IsTrue();
+      await Assert.That(wrapRedirect.Error.Code).IsEqualTo(SecretErrorCode.AuthenticationFailed);
+
+      var unwrapRedirect = await redirectProvider.UnwrapKeyAsync("vault:v1:abc"u8.ToArray());
+      await Assert.That(unwrapRedirect.Failed).IsTrue();
+      await Assert.That(unwrapRedirect.Error.Code).IsEqualTo(SecretErrorCode.AuthenticationFailed);
+
+      var invalidUtf8Unwrap = await redirectProvider.UnwrapKeyAsync(new byte[] { 0xFF, 0xFE, 0xFD });
+      await Assert.That(invalidUtf8Unwrap.Failed).IsTrue();
+      await Assert.That(invalidUtf8Unwrap.Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+
+      var controlCharUnwrap = await redirectProvider.UnwrapKeyAsync("vault:v1:abc\n"u8.ToArray());
+      await Assert.That(controlCharUnwrap.Failed).IsTrue();
+      await Assert.That(controlCharUnwrap.Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+
+      using var okHandler = new StubKmsHttpMessageHandler((_, _) => (HttpStatusCode.OK, "{\"data\":{\"ciphertext\":\"vault:v1:abc\"}}"));
+      using var okClient = new HttpClient(okHandler);
+      var failingAuthProvider = new HttpKmsKeyWrappingProvider(
+         okClient,
+         protocol,
+         static (_, _) => throw new InvalidOperationException("token service unavailable"));
+
+      var wrapAuthFail = await failingAuthProvider.WrapKeyAsync(new byte[32]);
+      await Assert.That(wrapAuthFail.Failed).IsTrue();
+      await Assert.That(wrapAuthFail.Error.Code).IsEqualTo(SecretErrorCode.AuthenticationFailed);
+
+      var unwrapAuthFail = await failingAuthProvider.UnwrapKeyAsync("vault:v1:abc"u8.ToArray());
+      await Assert.That(unwrapAuthFail.Failed).IsTrue();
+      await Assert.That(unwrapAuthFail.Error.Code).IsEqualTo(SecretErrorCode.AuthenticationFailed);
+   }
+
+   [Test]
+   public async Task AutoUnsealRootKeyProviderRejectsEmptyWrappedKeyBlobFromWrapper()
+   {
+      var dir = Path.Combine(Path.GetTempPath(), $"bsk-empty-wrap-{Guid.NewGuid():N}");
+      Directory.CreateDirectory(dir);
+      var blobPath = Path.Combine(dir, "empty.sealed");
+
+      try
+      {
+         var provider = AutoUnsealRootKeyProvider.OpenOrCreateSingleNode(blobPath, new EmptyBlobWrappingProvider());
+         var res = await provider.LoadRootKeyAsync();
+
+         await Assert.That(res.Failed).IsTrue();
+         await Assert.That(res.Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+         await Assert.That(File.Exists(blobPath)).IsFalse();
+      }
+      finally
+      {
+         if (Directory.Exists(dir))
+         {
+            Directory.Delete(dir, recursive: true);
+         }
+      }
+   }
+
+   private sealed class RedirectSimulatingHandler(Uri redirectedUri) : HttpMessageHandler
+   {
+      protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+      {
+         request.RequestUri = redirectedUri;
+         var response = new HttpResponseMessage(HttpStatusCode.OK)
+         {
+            RequestMessage = request,
+            Content = new StringContent("{\"data\":{\"ciphertext\":\"vault:v1:stolen\",\"plaintext\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}}")
+         };
+         return Task.FromResult(response);
+      }
+   }
+
+   private sealed class EmptyBlobWrappingProvider : IKeyWrappingProvider
+   {
+      public ValueTask<Result<byte[], SecretError>> WrapKeyAsync(ReadOnlyMemory<byte> plaintextKey, CancellationToken ct = default)
+         => ValueTask.FromResult<Result<byte[], SecretError>>(new(Array.Empty<byte>()));
+
+      public ValueTask<Result<SecretLease, SecretError>> UnwrapKeyAsync(ReadOnlyMemory<byte> wrappedKeyBlob, CancellationToken ct = default)
+         => ValueTask.FromResult<Result<SecretLease, SecretError>>(new(SecretError.CorruptedData("empty")));
+   }
+
    private sealed class ThrowingHttpMessageHandler : HttpMessageHandler
    {
       private readonly Func<Exception> _exceptionFactory;

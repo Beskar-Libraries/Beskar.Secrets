@@ -71,7 +71,7 @@ public sealed class ChunkedStreamProtector
       using var wrappedDekOwner = new MemoryOwner<byte>(AeadCipher.KeySizeBytes, clearArray: true);
       using var dekTagOwner = new MemoryOwner<byte>(AeadCipher.TagSizeBytes, clearArray: true);
       using var plainBuffer = new MemoryOwner<byte>(chunkSize, clearArray: true);
-      using var cipherBuffer = new MemoryOwner<byte>(chunkSize + 21, clearArray: true);
+      using var cipherBuffer = new MemoryOwner<byte>(checked(chunkSize + 21), clearArray: true);
 
       try
       {
@@ -106,7 +106,7 @@ public sealed class ChunkedStreamProtector
             return wrapResult;
          }
 
-         var headerLength = 4 + 1 + 1 + 4 + AeadCipher.NonceSizeBytes + 2 + keyNameBytes.Length + 4 + AeadCipher.NonceSizeBytes + AeadCipher.KeySizeBytes + AeadCipher.TagSizeBytes;
+         var headerLength = checked(4 + 1 + 1 + 4 + AeadCipher.NonceSizeBytes + 2 + keyNameBytes.Length + 4 + AeadCipher.NonceSizeBytes + AeadCipher.KeySizeBytes + AeadCipher.TagSizeBytes);
          using var headerOwner = new MemoryOwner<byte>(headerLength, clearArray: false);
          WriteStreamHeader(
             headerOwner.Span,
@@ -497,7 +497,7 @@ public sealed class ChunkedStreamProtector
       Span<byte> chunkNonce = stackalloc byte[AeadCipher.NonceSizeBytes];
       DeriveChunkNonce(baseNonce, chunkIndex, chunkNonce);
 
-      var aadLength = 15 + callerAad.Length;
+      var aadLength = checked(15 + callerAad.Length);
       using var aadOwner = new SpanOwner<byte>(aadLength, clearArray: false);
       WriteChunkAad(aadOwner.Span, algorithm, chunkIndex, isFinal, callerAad);
 
@@ -524,7 +524,7 @@ public sealed class ChunkedStreamProtector
       Span<byte> chunkNonce = stackalloc byte[AeadCipher.NonceSizeBytes];
       DeriveChunkNonce(baseNonce, chunkIndex, chunkNonce);
 
-      var aadLength = 15 + callerAad.Length;
+      var aadLength = checked(15 + callerAad.Length);
       using var aadOwner = new SpanOwner<byte>(aadLength, clearArray: false);
       WriteChunkAad(aadOwner.Span, algorithm, chunkIndex, isFinal, callerAad);
 

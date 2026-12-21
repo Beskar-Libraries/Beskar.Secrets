@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Unicode;
 using Beskar.Memory.Owners;
 using Beskar.Memory.Results;
 using Beskar.Secrets.Contracts.Enums;
@@ -35,11 +36,10 @@ public sealed class VaultTransitKmsProtocol : IHttpKmsProtocol
       bool allowInsecureHttp = false)
    {
       KmsUriValidation.ValidateEndpointUri(vaultBaseAddress, allowInsecureHttp, nameof(vaultBaseAddress));
-      ArgumentException.ThrowIfNullOrWhiteSpace(keyName);
 
-      var baseStr = vaultBaseAddress.ToString().TrimEnd('/');
+      var baseStr = vaultBaseAddress.AbsoluteUri.TrimEnd('/');
       var mount = KmsUriValidation.NormalizeAndEscapeMountPath(transitMount, nameof(transitMount));
-      var escapedKey = Uri.EscapeDataString(keyName);
+      var escapedKey = KmsUriValidation.ValidateAndEscapePathSegment(keyName, nameof(keyName));
 
       _encryptUri = new Uri($"{baseStr}/v1/{mount}/encrypt/{escapedKey}");
       _decryptUri = new Uri($"{baseStr}/v1/{mount}/decrypt/{escapedKey}");
@@ -109,7 +109,20 @@ public sealed class VaultTransitKmsProtocol : IHttpKmsProtocol
    /// <inheritdoc />
    public HttpRequestMessage CreateUnwrapRequest(ReadOnlySpan<byte> wrappedKeyBlob)
    {
-      var buffer = new ArrayBufferWriter<byte>(wrappedKeyBlob.Length + 32);
+      if (wrappedKeyBlob.IsEmpty || !Utf8.IsValid(wrappedKeyBlob))
+      {
+         throw new FormatException("Vault Transit wrapped key blob must be a non-empty valid UTF-8 ciphertext token.");
+      }
+
+      for (var i = 0; i < wrappedKeyBlob.Length; i++)
+      {
+         if (wrappedKeyBlob[i] < 0x20 || wrappedKeyBlob[i] == 0x7F)
+         {
+            throw new FormatException("Vault Transit wrapped key blob contains invalid control characters.");
+         }
+      }
+
+      var buffer = new ArrayBufferWriter<byte>(checked(wrappedKeyBlob.Length + 32));
 
       using (var json = new Utf8JsonWriter(buffer, JsonOptions))
       {

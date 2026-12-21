@@ -78,6 +78,30 @@ public sealed partial class SecretsGenerator
       defaultSeverity: DiagnosticSeverity.Error,
       isEnabledByDefault: true);
 
+   internal static readonly DiagnosticDescriptor InvalidSecretPathRule = new(
+      id: "BSKSEC010",
+      title: "Invalid secret path segment",
+      messageFormat: "Secret path '{0}' on property '{1}' contains an empty or whitespace-only path segment",
+      category: DiagnosticsCategory,
+      defaultSeverity: DiagnosticSeverity.Error,
+      isEnabledByDefault: true);
+
+   internal static readonly DiagnosticDescriptor RequiredNonSecretMemberRule = new(
+      id: "BSKSEC011",
+      title: "Required non-secret member cannot be initialized",
+      messageFormat: "Type '{0}' declares required non-secret member '{1}' which cannot be initialized by generated LoadAsync",
+      category: DiagnosticsCategory,
+      defaultSeverity: DiagnosticSeverity.Error,
+      isEnabledByDefault: true);
+
+   internal static readonly DiagnosticDescriptor ConflictingMemberRule = new(
+      id: "BSKSEC012",
+      title: "Member conflicts with generated secret section member",
+      messageFormat: "Type '{0}' declares or inherits member '{1}' which conflicts with generated [SecretSection] members",
+      category: DiagnosticsCategory,
+      defaultSeverity: DiagnosticSeverity.Error,
+      isEnabledByDefault: true);
+
    private static readonly Dictionary<string, DiagnosticDescriptor> DiagnosticsMap = new(StringComparer.Ordinal)
    {
       [MustBePartialRule.Id] = MustBePartialRule,
@@ -88,6 +112,9 @@ public sealed partial class SecretsGenerator
       [DuplicateSecretPathRule.Id] = DuplicateSecretPathRule,
       [UnsupportedSectionTypeRule.Id] = UnsupportedSectionTypeRule,
       [OptionalPropertyMustBeNullableRule.Id] = OptionalPropertyMustBeNullableRule,
-      [FileLocalTypeNotSupportedRule.Id] = FileLocalTypeNotSupportedRule
+      [FileLocalTypeNotSupportedRule.Id] = FileLocalTypeNotSupportedRule,
+      [InvalidSecretPathRule.Id] = InvalidSecretPathRule,
+      [RequiredNonSecretMemberRule.Id] = RequiredNonSecretMemberRule,
+      [ConflictingMemberRule.Id] = ConflictingMemberRule
    };
 }

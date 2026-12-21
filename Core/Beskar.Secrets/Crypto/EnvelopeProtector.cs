@@ -203,8 +203,14 @@ public sealed class EnvelopeProtector
    {
       ArgumentNullException.ThrowIfNull(writer);
 
-      var requiredLength = GetEnvelopeLength(keyName, plaintext.Length);
-      var buffer = writer.GetSpan(requiredLength);
+      var lengthResult = TryComputeEnvelopeLength(keyName, plaintext.Length);
+
+      if (lengthResult.Failed)
+      {
+         return new(lengthResult.Error);
+      }
+
+      var buffer = writer.GetSpan(lengthResult.Success);
       var result = Encrypt(keyName, plaintext, buffer, associatedData);
 
       if (result.IsSuccess)
@@ -221,8 +227,14 @@ public sealed class EnvelopeProtector
       ReadOnlySpan<byte> plaintext,
       ReadOnlySpan<byte> associatedData = default)
    {
-      var requiredLength = GetEnvelopeLength(keyName, plaintext.Length);
-      var output = new byte[requiredLength];
+      var lengthResult = TryComputeEnvelopeLength(keyName, plaintext.Length);
+
+      if (lengthResult.Failed)
+      {
+         return new(lengthResult.Error);
+      }
+
+      var output = new byte[lengthResult.Success];
       var result = Encrypt(keyName, plaintext, output, associatedData);
 
       if (result.Failed)
@@ -640,8 +652,32 @@ public sealed class EnvelopeProtector
       writer.WriteBigEndian(ciphertextLength);
    }
 
+   private static Result<int, SecretError> TryComputeEnvelopeLength(string keyName, int plaintextLength)
+   {
+      if (string.IsNullOrWhiteSpace(keyName))
+      {
+         return new(SecretError.InvalidArgument("Key name must not be empty."));
+      }
+
+      var keyNameByteCount = Encoding.UTF8.GetByteCount(keyName);
+
+      if (keyNameByteCount > ushort.MaxValue)
+      {
+         return new(SecretError.InvalidArgument("Key name exceeds maximum wire length."));
+      }
+
+      try
+      {
+         return new(checked(PrefixBeforeKeyNameBytes + keyNameByteCount + FixedTailHeaderBytes + plaintextLength));
+      }
+      catch (OverflowException)
+      {
+         return new(SecretError.InvalidArgument("Envelope byte length exceeds maximum buffer size."));
+      }
+   }
+
    private static int BuildPayloadAadLength(int keyNameBytesLength, int callerAadLength)
-      => 4 + 1 + 1 + 2 + keyNameBytesLength + AeadCipher.NonceSizeBytes + 4 + callerAadLength;
+      => checked(4 + 1 + 1 + 2 + keyNameBytesLength + AeadCipher.NonceSizeBytes + 4 + callerAadLength);
 
    private static void WritePayloadAad(
       Span<byte> destination,

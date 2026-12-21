@@ -44,31 +44,9 @@ public sealed class InMemoryKeyRing : IKeyRing
       KeyPurpose purpose = KeyPurpose.EnvelopeEncryption,
       TimeSpan? lifetime = null)
    {
-      if (string.IsNullOrWhiteSpace(keyName))
-      {
-         return new(SecretError.InvalidArgument("Key name must not be empty."));
-      }
-
-      if (!algorithm.IsFastDefined())
-      {
-         return new(SecretError.Create(SecretErrorCode.UnsupportedAlgorithm, "Unsupported cipher algorithm."));
-      }
-
-      if (!purpose.IsFastDefined())
-      {
-         return new(SecretError.InvalidArgument("Unsupported key purpose."));
-      }
-
-      if (lifetime.HasValue && lifetime.Value <= TimeSpan.Zero)
-      {
-         return new(SecretError.InvalidArgument("Key lifetime must be positive when specified."));
-      }
-
-      var now = _timeProvider.GetUtcNow();
-      var expiresAt = lifetime.HasValue ? now.Add(lifetime.Value) : (DateTimeOffset?)null;
-
-      using var material = SecretLease.CreateRandom(KeyMaterial.KeySizeBytes);
-      return ImportKeyVersion(keyName, 1, algorithm, purpose, KeyVersionState.Active, now, expiresAt, material.AsSpan(), emitAudit: true, isRotation: false);
+      var result = CreateKeyDeferred(keyName, algorithm, purpose, lifetime, out var pendingAudit);
+      RecordAuditIfPresent(pendingAudit);
+      return result;
    }
 
    /// <inheritdoc />
@@ -77,58 +55,17 @@ public sealed class InMemoryKeyRing : IKeyRing
       CipherAlgorithm? newAlgorithm = null,
       TimeSpan? lifetime = null)
    {
-      if (string.IsNullOrWhiteSpace(keyName))
-      {
-         return new(SecretError.InvalidArgument("Key name must not be empty."));
-      }
-
-      if (lifetime.HasValue && lifetime.Value <= TimeSpan.Zero)
-      {
-         return new(SecretError.InvalidArgument("Key lifetime must be positive when specified."));
-      }
-
-      using var material = SecretLease.CreateRandom(KeyMaterial.KeySizeBytes);
-      var now = _timeProvider.GetUtcNow();
-
-      return RotateKeyWithMaterial(keyName, material.AsSpan(), newAlgorithm, now, lifetime);
+      var result = RotateKeyDeferred(keyName, newAlgorithm, lifetime, deferSuccessSideEffects: false, out var pendingAudit);
+      RecordAuditIfPresent(pendingAudit);
+      return result;
    }
 
    /// <inheritdoc />
    public VoidResult<SecretError> RevokeKey(string keyName, uint version, bool allowRevokeActive = false)
    {
-      if (string.IsNullOrWhiteSpace(keyName))
-      {
-         return new(SecretError.InvalidArgument("Key name must not be empty."));
-      }
-
-      lock (_gate)
-      {
-         ThrowIfDisposed();
-
-         if (!_keys.TryGetValue(keyName, out var versions))
-         {
-            return new(SecretError.KeyNotFound(keyName, version));
-         }
-
-         var record = FindVersion(versions, version);
-
-         if (record is null)
-         {
-            return new(SecretError.KeyNotFound(keyName, version));
-         }
-
-         if (!allowRevokeActive && record.Info.State == KeyVersionState.Active)
-         {
-            SecretMetrics.RecordGuardedOperation("revoke_active_key");
-            EmitAudit(SecretAuditAction.OperationGuarded, keyName, version, succeeded: false, SecretErrorCode.OperationGuarded);
-            return new(SecretError.OperationGuarded(
-               $"Refusing to revoke active primary key '{keyName}' version {version.ToString(CultureInfo.InvariantCulture)}. Rotate to a new version first, or pass allowRevokeActive: true for emergency revocation."));
-         }
-
-         record.RevokeMaterial();
-         EmitAudit(SecretAuditAction.KeyRevoked, keyName, version, succeeded: true);
-         return new();
-      }
+      var result = RevokeKeyDeferred(keyName, version, allowRevokeActive, out var pendingAudit);
+      RecordAuditIfPresent(pendingAudit);
+      return result;
    }
 
    /// <inheritdoc />
@@ -137,43 +74,9 @@ public sealed class InMemoryKeyRing : IKeyRing
       KeyPurpose expectedPurpose,
       Span<byte> destination)
    {
-      if (string.IsNullOrWhiteSpace(keyName))
-      {
-         return new(SecretError.InvalidArgument("Key name must not be empty."));
-      }
-
-      if (destination.Length < KeyMaterial.KeySizeBytes)
-      {
-         return new(SecretError.Create(SecretErrorCode.BufferTooSmall, "Destination buffer must be at least 32 bytes."));
-      }
-
-      lock (_gate)
-      {
-         ThrowIfDisposed();
-
-         if (!_keys.TryGetValue(keyName, out var versions))
-         {
-            return new(SecretError.KeyNotFound(keyName));
-         }
-
-         var primary = FindPrimary(versions);
-
-         if (primary is null)
-         {
-            return new(SecretError.Create(SecretErrorCode.KeyRevoked, $"Key '{keyName}' has no active version."));
-         }
-
-         var validation = ValidateRecordForUse(primary, expectedPurpose, allowDecryptOnly: false);
-
-         if (validation.Failed)
-         {
-            EmitAudit(SecretAuditAction.AccessDenied, keyName, primary.Info.Version, succeeded: false, validation.Error.Code);
-            return new(validation.Error);
-         }
-
-         primary.Material!.AsSpan().CopyTo(destination);
-         return new(primary.Info);
-      }
+      var result = ExportPrimaryKeyDeferredAudit(keyName, expectedPurpose, destination, out var pendingAudit);
+      RecordAuditIfPresent(pendingAudit);
+      return result;
    }
 
    /// <inheritdoc />
@@ -193,45 +96,9 @@ public sealed class InMemoryKeyRing : IKeyRing
       KeyPurpose expectedPurpose,
       Span<byte> destination)
    {
-      if (keyName.IsWhiteSpace())
-      {
-         return new(SecretError.InvalidArgument("Key name must not be empty."));
-      }
-
-      if (destination.Length < KeyMaterial.KeySizeBytes)
-      {
-         return new(SecretError.Create(SecretErrorCode.BufferTooSmall, "Destination buffer must be at least 32 bytes."));
-      }
-
-      lock (_gate)
-      {
-         ThrowIfDisposed();
-
-         var lookup = _keys.GetAlternateLookup<ReadOnlySpan<char>>();
-
-         if (!lookup.TryGetValue(keyName, out var versions))
-         {
-            return new(SecretError.KeyNotFound(keyName.ToString(), version));
-         }
-
-         var record = FindVersion(versions, version);
-
-         if (record is null)
-         {
-            return new(SecretError.KeyNotFound(keyName.ToString(), version));
-         }
-
-         var validation = ValidateRecordForUse(record, expectedPurpose, allowDecryptOnly: true);
-
-         if (validation.Failed)
-         {
-            EmitAudit(SecretAuditAction.AccessDenied, record.Info.KeyName, version, succeeded: false, validation.Error.Code);
-            return new(validation.Error);
-         }
-
-         record.Material!.AsSpan().CopyTo(destination);
-         return new(record.Info);
-      }
+      var result = ExportKeyVersionDeferredAudit(keyName, version, expectedPurpose, destination, out var pendingAudit);
+      RecordAuditIfPresent(pendingAudit);
+      return result;
    }
 
    /// <inheritdoc />
@@ -329,7 +196,9 @@ public sealed class InMemoryKeyRing : IKeyRing
          return new(SecretError.InvalidArgument("Unsupported key purpose."));
       }
 
-      return ImportKeyVersion(keyName, 1, algorithm, purpose, KeyVersionState.Active, createdAt, expiresAt, rawKeyBytes, emitAudit: true, isRotation: false);
+      var result = ImportKeyVersion(keyName, 1, algorithm, purpose, KeyVersionState.Active, createdAt, expiresAt, rawKeyBytes, emitAudit: true, isRotation: false, out var pendingAudit);
+      RecordAuditIfPresent(pendingAudit);
+      return result;
    }
 
    /// <summary>Deterministically rotates an existing key family with caller-supplied key material (used by synced cluster log replay).</summary>
@@ -340,63 +209,9 @@ public sealed class InMemoryKeyRing : IKeyRing
       DateTimeOffset createdAt,
       TimeSpan? lifetime)
    {
-      if (string.IsNullOrWhiteSpace(keyName))
-      {
-         return new(SecretError.InvalidArgument("Key name must not be empty."));
-      }
-
-      if (rawKeyBytes.Length != KeyMaterial.KeySizeBytes)
-      {
-         return new(SecretError.InvalidArgument("Key material must be exactly 32 bytes."));
-      }
-
-      if (lifetime.HasValue && lifetime.Value <= TimeSpan.Zero)
-      {
-         return new(SecretError.InvalidArgument("Key lifetime must be positive when specified."));
-      }
-
-      lock (_gate)
-      {
-         ThrowIfDisposed();
-
-         if (!_keys.TryGetValue(keyName, out var versions) || versions.Count == 0)
-         {
-            return new(SecretError.KeyNotFound(keyName));
-         }
-
-         var latest = versions[^1];
-
-         if (latest.Info.Version == uint.MaxValue)
-         {
-            return new(SecretError.VersionConflict($"Key '{keyName}' has reached the maximum version limit."));
-         }
-
-         var algorithm = newAlgorithm ?? latest.Info.Algorithm;
-
-         if (!algorithm.IsFastDefined())
-         {
-            return new(SecretError.Create(SecretErrorCode.UnsupportedAlgorithm, "Unsupported cipher algorithm."));
-         }
-
-         foreach (var existing in versions)
-         {
-            if (existing.Info.State == KeyVersionState.Active)
-            {
-               existing.Info = existing.Info with { State = KeyVersionState.DecryptOnly };
-            }
-         }
-
-         var nextVersion = latest.Info.Version + 1;
-         var expiresAt = lifetime.HasValue ? createdAt.Add(lifetime.Value) : (DateTimeOffset?)null;
-         var info = new KeyVersionInfo(keyName, nextVersion, algorithm, latest.Info.Purpose, KeyVersionState.Active, createdAt, expiresAt);
-
-         versions.Add(new KeyRecord(info, new KeyMaterial(rawKeyBytes)));
-
-         SecretMetrics.RecordKeyRotation(keyName);
-         EmitAudit(SecretAuditAction.KeyRotated, keyName, nextVersion, succeeded: true);
-
-         return new(info);
-      }
+      var result = RotateKeyWithMaterialCore(keyName, rawKeyBytes, newAlgorithm, createdAt, lifetime, deferSuccessSideEffects: false, out var pendingAudit);
+      RecordAuditIfPresent(pendingAudit);
+      return result;
    }
 
    /// <summary>
@@ -414,13 +229,13 @@ public sealed class InMemoryKeyRing : IKeyRing
 
          foreach (var list in _keys.Values)
          {
-            totalCount += list.Count;
+            totalCount = checked(totalCount + list.Count);
 
             foreach (var record in list)
             {
                var nameByteCount = Encoding.UTF8.GetByteCount(record.Info.KeyName);
-               exactSize += 4 + nameByteCount + 4 + 1 + 1 + 1 + 8 + 1 + (record.Info.ExpiresAt.HasValue ? 8 : 0) + 1;
-               exactSize += record.Info.State == KeyVersionState.Revoked || record.Material is null ? 0 : KeyMaterial.KeySizeBytes;
+               exactSize = checked(exactSize + 4 + nameByteCount + 4 + 1 + 1 + 1 + 8 + 1 + (record.Info.ExpiresAt.HasValue ? 8 : 0) + 1);
+               exactSize = checked(exactSize + (record.Info.State == KeyVersionState.Revoked || record.Material is null ? 0 : KeyMaterial.KeySizeBytes));
             }
          }
 
@@ -538,6 +353,12 @@ public sealed class InMemoryKeyRing : IKeyRing
             }
 
             var keyVersion = reader.ReadBigEndian<uint>();
+
+            if (keyVersion == 0)
+            {
+               return new(SecretError.CorruptedData("Key version in snapshot must be greater than zero."));
+            }
+
             var algorithm = (CipherAlgorithm)reader.ReadByte();
             var purpose = (KeyPurpose)reader.ReadByte();
             var state = (KeyVersionState)reader.ReadByte();
@@ -548,14 +369,26 @@ public sealed class InMemoryKeyRing : IKeyRing
             }
 
             var createdTicks = reader.ReadBigEndian<long>();
-            var hasExpiry = reader.ReadByte() != 0;
+            var hasExpiryByte = reader.ReadByte();
+
+            if (hasExpiryByte > 1)
+            {
+               return new(SecretError.CorruptedData("Invalid expiry flag in KeyRing snapshot."));
+            }
+
+            var hasExpiry = hasExpiryByte == 1;
             DateTimeOffset? expiresAt = hasExpiry ? new DateTimeOffset(reader.ReadBigEndian<long>(), TimeSpan.Zero) : null;
             var keyLen = reader.ReadByte();
 
             KeyMaterial? material;
 
-            if (keyLen == 0)
+            if (state == KeyVersionState.Revoked)
             {
+               if (keyLen != 0)
+               {
+                  return new(SecretError.CorruptedData("Revoked key entry in snapshot must not contain key material."));
+               }
+
                material = null;
             }
             else if (keyLen == KeyMaterial.KeySizeBytes && reader.BytesRemaining >= keyLen)
@@ -564,7 +397,7 @@ public sealed class InMemoryKeyRing : IKeyRing
             }
             else
             {
-               return new(SecretError.CorruptedData("Invalid key material length."));
+               return new(SecretError.CorruptedData("Non-revoked key entry in snapshot must contain exactly 32 bytes of key material."));
             }
 
             var info = new KeyVersionInfo(keyName, keyVersion, algorithm, purpose, state, new DateTimeOffset(createdTicks, TimeSpan.Zero), expiresAt);
@@ -573,6 +406,32 @@ public sealed class InMemoryKeyRing : IKeyRing
             {
                list = [];
                restored[keyName] = list;
+            }
+            else
+            {
+               if (keyVersion <= list[^1].Info.Version)
+               {
+                  material?.Dispose();
+                  return new(SecretError.CorruptedData("Key versions in snapshot must be strictly ascending and unique."));
+               }
+
+               if (list[0].Info.Purpose != purpose)
+               {
+                  material?.Dispose();
+                  return new(SecretError.CorruptedData("Key versions in the same key family must share the same purpose."));
+               }
+
+               if (state == KeyVersionState.Active)
+               {
+                  for (var j = 0; j < list.Count; j++)
+                  {
+                     if (list[j].Info.State == KeyVersionState.Active)
+                     {
+                        material?.Dispose();
+                        return new(SecretError.CorruptedData("Key family in snapshot contains more than one active key version."));
+                     }
+                  }
+               }
             }
 
             list.Add(new KeyRecord(info, material));
@@ -643,6 +502,287 @@ public sealed class InMemoryKeyRing : IKeyRing
       }
    }
 
+   internal Result<KeyVersionInfo, SecretError> CreateKeyDeferred(
+      string keyName,
+      CipherAlgorithm algorithm,
+      KeyPurpose purpose,
+      TimeSpan? lifetime,
+      out SecretAuditEvent? pendingAudit)
+   {
+      pendingAudit = null;
+
+      if (string.IsNullOrWhiteSpace(keyName))
+      {
+         return new(SecretError.InvalidArgument("Key name must not be empty."));
+      }
+
+      if (!algorithm.IsFastDefined())
+      {
+         return new(SecretError.Create(SecretErrorCode.UnsupportedAlgorithm, "Unsupported cipher algorithm."));
+      }
+
+      if (!purpose.IsFastDefined())
+      {
+         return new(SecretError.InvalidArgument("Unsupported key purpose."));
+      }
+
+      var now = _timeProvider.GetUtcNow();
+
+      if (!TryComputeExpiresAt(now, lifetime, out var expiresAt))
+      {
+         return new(SecretError.InvalidArgument("Key lifetime must be positive and within the valid timestamp range."));
+      }
+
+      using var material = SecretLease.CreateRandom(KeyMaterial.KeySizeBytes);
+      return ImportKeyVersion(keyName, 1, algorithm, purpose, KeyVersionState.Active, now, expiresAt, material.AsSpan(), emitAudit: true, isRotation: false, out pendingAudit);
+   }
+
+   internal Result<KeyVersionInfo, SecretError> RotateKeyDeferred(
+      string keyName,
+      CipherAlgorithm? newAlgorithm,
+      TimeSpan? lifetime,
+      bool deferSuccessSideEffects,
+      out SecretAuditEvent? pendingAudit)
+   {
+      pendingAudit = null;
+
+      if (string.IsNullOrWhiteSpace(keyName))
+      {
+         return new(SecretError.InvalidArgument("Key name must not be empty."));
+      }
+
+      var now = _timeProvider.GetUtcNow();
+
+      if (!TryComputeExpiresAt(now, lifetime, out _))
+      {
+         return new(SecretError.InvalidArgument("Key lifetime must be positive and within the valid timestamp range."));
+      }
+
+      using var material = SecretLease.CreateRandom(KeyMaterial.KeySizeBytes);
+      return RotateKeyWithMaterialCore(keyName, material.AsSpan(), newAlgorithm, now, lifetime, deferSuccessSideEffects, out pendingAudit);
+   }
+
+   internal VoidResult<SecretError> RevokeKeyDeferred(
+      string keyName,
+      uint version,
+      bool allowRevokeActive,
+      out SecretAuditEvent? pendingAudit)
+   {
+      pendingAudit = null;
+
+      if (string.IsNullOrWhiteSpace(keyName))
+      {
+         return new(SecretError.InvalidArgument("Key name must not be empty."));
+      }
+
+      lock (_gate)
+      {
+         ThrowIfDisposed();
+
+         if (!_keys.TryGetValue(keyName, out var versions))
+         {
+            return new(SecretError.KeyNotFound(keyName, version));
+         }
+
+         var record = FindVersion(versions, version);
+
+         if (record is null)
+         {
+            return new(SecretError.KeyNotFound(keyName, version));
+         }
+
+         if (!allowRevokeActive && record.Info.State == KeyVersionState.Active)
+         {
+            SecretMetrics.RecordGuardedOperation("revoke_active_key");
+            pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.OperationGuarded, keyName, version, succeeded: false, SecretErrorCode.OperationGuarded);
+            return new(SecretError.OperationGuarded(
+               $"Refusing to revoke active primary key '{keyName}' version {version.ToString(CultureInfo.InvariantCulture)}. Rotate to a new version first, or pass allowRevokeActive: true for emergency revocation."));
+         }
+
+         record.RevokeMaterial();
+         pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.KeyRevoked, keyName, version, succeeded: true);
+         return new();
+      }
+   }
+
+   internal Result<KeyVersionInfo, SecretError> ExportPrimaryKeyDeferredAudit(
+      string keyName,
+      KeyPurpose expectedPurpose,
+      Span<byte> destination,
+      out SecretAuditEvent? pendingAudit)
+   {
+      pendingAudit = null;
+
+      if (string.IsNullOrWhiteSpace(keyName))
+      {
+         return new(SecretError.InvalidArgument("Key name must not be empty."));
+      }
+
+      if (destination.Length < KeyMaterial.KeySizeBytes)
+      {
+         return new(SecretError.Create(SecretErrorCode.BufferTooSmall, "Destination buffer must be at least 32 bytes."));
+      }
+
+      lock (_gate)
+      {
+         ThrowIfDisposed();
+
+         if (!_keys.TryGetValue(keyName, out var versions))
+         {
+            return new(SecretError.KeyNotFound(keyName));
+         }
+
+         var primary = FindPrimary(versions);
+
+         if (primary is null)
+         {
+            return new(SecretError.Create(SecretErrorCode.KeyRevoked, $"Key '{keyName}' has no active version."));
+         }
+
+         var validation = ValidateRecordForUse(primary, expectedPurpose, allowDecryptOnly: false);
+
+         if (validation.Failed)
+         {
+            pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.AccessDenied, keyName, primary.Info.Version, succeeded: false, validation.Error.Code);
+            return new(validation.Error);
+         }
+
+         primary.Material!.AsSpan().CopyTo(destination);
+         return new(primary.Info);
+      }
+   }
+
+   internal Result<KeyVersionInfo, SecretError> ExportKeyVersionDeferredAudit(
+      ReadOnlySpan<char> keyName,
+      uint version,
+      KeyPurpose expectedPurpose,
+      Span<byte> destination,
+      out SecretAuditEvent? pendingAudit)
+   {
+      pendingAudit = null;
+
+      if (keyName.IsWhiteSpace())
+      {
+         return new(SecretError.InvalidArgument("Key name must not be empty."));
+      }
+
+      if (destination.Length < KeyMaterial.KeySizeBytes)
+      {
+         return new(SecretError.Create(SecretErrorCode.BufferTooSmall, "Destination buffer must be at least 32 bytes."));
+      }
+
+      lock (_gate)
+      {
+         ThrowIfDisposed();
+
+         var lookup = _keys.GetAlternateLookup<ReadOnlySpan<char>>();
+
+         if (!lookup.TryGetValue(keyName, out var versions))
+         {
+            return new(SecretError.KeyNotFound(keyName.ToString(), version));
+         }
+
+         var record = FindVersion(versions, version);
+
+         if (record is null)
+         {
+            return new(SecretError.KeyNotFound(keyName.ToString(), version));
+         }
+
+         var validation = ValidateRecordForUse(record, expectedPurpose, allowDecryptOnly: true);
+
+         if (validation.Failed)
+         {
+            pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.AccessDenied, record.Info.KeyName, version, succeeded: false, validation.Error.Code);
+            return new(validation.Error);
+         }
+
+         record.Material!.AsSpan().CopyTo(destination);
+         return new(record.Info);
+      }
+   }
+
+   internal void RecordAuditIfPresent(SecretAuditEvent? auditEvent)
+   {
+      if (auditEvent.HasValue)
+      {
+         var evt = auditEvent.Value;
+         _auditSink.Record(in evt);
+      }
+   }
+
+   private Result<KeyVersionInfo, SecretError> RotateKeyWithMaterialCore(
+      string keyName,
+      ReadOnlySpan<byte> rawKeyBytes,
+      CipherAlgorithm? newAlgorithm,
+      DateTimeOffset createdAt,
+      TimeSpan? lifetime,
+      bool deferSuccessSideEffects,
+      out SecretAuditEvent? pendingAudit)
+   {
+      pendingAudit = null;
+
+      if (string.IsNullOrWhiteSpace(keyName))
+      {
+         return new(SecretError.InvalidArgument("Key name must not be empty."));
+      }
+
+      if (rawKeyBytes.Length != KeyMaterial.KeySizeBytes)
+      {
+         return new(SecretError.InvalidArgument("Key material must be exactly 32 bytes."));
+      }
+
+      if (!TryComputeExpiresAt(createdAt, lifetime, out var expiresAt))
+      {
+         return new(SecretError.InvalidArgument("Key lifetime must be positive and within the valid timestamp range."));
+      }
+
+      lock (_gate)
+      {
+         ThrowIfDisposed();
+
+         if (!_keys.TryGetValue(keyName, out var versions) || versions.Count == 0)
+         {
+            return new(SecretError.KeyNotFound(keyName));
+         }
+
+         var latest = versions[^1];
+
+         if (latest.Info.Version == uint.MaxValue)
+         {
+            return new(SecretError.VersionConflict($"Key '{keyName}' has reached the maximum version limit."));
+         }
+
+         var algorithm = newAlgorithm ?? latest.Info.Algorithm;
+
+         if (!algorithm.IsFastDefined())
+         {
+            return new(SecretError.Create(SecretErrorCode.UnsupportedAlgorithm, "Unsupported cipher algorithm."));
+         }
+
+         foreach (var existing in versions)
+         {
+            if (existing.Info.State == KeyVersionState.Active)
+            {
+               existing.Info = existing.Info with { State = KeyVersionState.DecryptOnly };
+            }
+         }
+
+         var nextVersion = latest.Info.Version + 1;
+         var info = new KeyVersionInfo(keyName, nextVersion, algorithm, latest.Info.Purpose, KeyVersionState.Active, createdAt, expiresAt);
+
+         versions.Add(new KeyRecord(info, new KeyMaterial(rawKeyBytes)));
+
+         if (!deferSuccessSideEffects)
+         {
+            SecretMetrics.RecordKeyRotation(keyName);
+         }
+
+         pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.KeyRotated, keyName, nextVersion, succeeded: true);
+         return new(info);
+      }
+   }
+
    private Result<KeyVersionInfo, SecretError> ImportKeyVersion(
       string keyName,
       uint version,
@@ -653,8 +793,11 @@ public sealed class InMemoryKeyRing : IKeyRing
       DateTimeOffset? expiresAt,
       ReadOnlySpan<byte> rawBytes,
       bool emitAudit,
-      bool isRotation)
+      bool isRotation,
+      out SecretAuditEvent? pendingAudit)
    {
+      pendingAudit = null;
+
       if (rawBytes.Length != KeyMaterial.KeySizeBytes)
       {
          return new(SecretError.InvalidArgument("Key material must be exactly 32 bytes."));
@@ -680,7 +823,7 @@ public sealed class InMemoryKeyRing : IKeyRing
 
          if (emitAudit)
          {
-            EmitAudit(SecretAuditAction.KeyCreated, keyName, version, succeeded: true);
+            pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.KeyCreated, keyName, version, succeeded: true);
          }
 
          return new(info);
@@ -720,23 +863,32 @@ public sealed class InMemoryKeyRing : IKeyRing
       return new();
    }
 
-   private void EmitAudit(
+   private static bool TryComputeExpiresAt(DateTimeOffset now, TimeSpan? lifetime, out DateTimeOffset? expiresAt)
+   {
+      if (!lifetime.HasValue)
+      {
+         expiresAt = null;
+         return true;
+      }
+
+      if (lifetime.Value <= TimeSpan.Zero || lifetime.Value > DateTimeOffset.MaxValue - now)
+      {
+         expiresAt = null;
+         return false;
+      }
+
+      expiresAt = now.Add(lifetime.Value);
+      return true;
+   }
+
+   private static SecretAuditEvent CreateAuditEvent(
+      DateTimeOffset timestamp,
       SecretAuditAction action,
       string target,
       uint version,
       bool succeeded,
       SecretErrorCode errorCode = SecretErrorCode.None)
-   {
-      var auditEvent = new SecretAuditEvent(
-         _timeProvider.GetUtcNow(),
-         action,
-         target,
-         version,
-         succeeded,
-         errorCode);
-
-      _auditSink.Record(in auditEvent);
-   }
+      => new(timestamp, action, target, version, succeeded, errorCode);
 
    private void ThrowIfDisposed()
    {

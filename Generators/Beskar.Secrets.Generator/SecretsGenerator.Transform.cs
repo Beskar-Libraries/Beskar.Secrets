@@ -49,7 +49,7 @@ public sealed partial class SecretsGenerator
          || typeSymbol.IsStatic
          || typeSymbol.IsAbstract
          || typeSymbol.Arity > 0
-         || !HasParameterlessConstructor(typeSymbol))
+         || !TryResolveParameterlessConstructor(typeSymbol, out var parameterlessCtorSetsRequired))
       {
          diagnostics.Add(
             UnsupportedSectionTypeRule.Id,
@@ -60,6 +60,7 @@ public sealed partial class SecretsGenerator
       }
 
       var containingTypes = CollectContainingTypes(typeSyntax, typeSymbol, diagnostics);
+      ValidateConflictingAndRequiredMembers(typeSyntax, typeSymbol, parameterlessCtorSetsRequired, diagnostics);
 
       if (diagnostics.HasDiagnostics)
       {
@@ -72,7 +73,13 @@ public sealed partial class SecretsGenerator
          && context.Attributes[0].ConstructorArguments.Length > 0
          && context.Attributes[0].ConstructorArguments[0].Value is string rawPrefix)
       {
-         prefix = rawPrefix.Trim().Trim('/');
+         prefix = NormalizePath(rawPrefix);
+
+         if (prefix.Length > 0 && HasInvalidPathSegment(prefix))
+         {
+            diagnostics.Add(InvalidSecretPathRule.Id, typeSyntax.Identifier.GetLocation(), prefix, typeSymbol.Name);
+            return diagnostics.Build();
+         }
       }
 
       var properties = new List<SecretPropertySpec>();
@@ -118,12 +125,17 @@ public sealed partial class SecretsGenerator
          if (attr.ConstructorArguments.Length > 0
             && attr.ConstructorArguments[0].Value is string rawName)
          {
-            relativeName = rawName.Trim().Trim('/');
+            relativeName = NormalizePath(rawName);
          }
 
          if (string.IsNullOrWhiteSpace(relativeName))
          {
             diagnostics.Add(EmptySecretNameRule.Id, propLocation, propSymbol.Name);
+            propertyValid = false;
+         }
+         else if (HasInvalidPathSegment(relativeName))
+         {
+            diagnostics.Add(InvalidSecretPathRule.Id, propLocation, relativeName, propSymbol.Name);
             propertyValid = false;
          }
 
@@ -251,13 +263,69 @@ public sealed partial class SecretsGenerator
       return false;
    }
 
-   private static bool HasParameterlessConstructor(INamedTypeSymbol typeSymbol)
+   private static string NormalizePath(string raw)
+      => raw.Trim().Trim('/').Trim();
+
+   private static bool HasInvalidPathSegment(string normalizedPath)
    {
+      var segmentStart = 0;
+
+      for (var i = 0; i <= normalizedPath.Length; i++)
+      {
+         if (i < normalizedPath.Length && normalizedPath[i] != '/')
+         {
+            continue;
+         }
+
+         var segmentLen = i - segmentStart;
+
+         if (segmentLen == 0)
+         {
+            return true;
+         }
+
+         var allWhitespace = true;
+
+         for (var j = segmentStart; j < i; j++)
+         {
+            if (!char.IsWhiteSpace(normalizedPath[j]))
+            {
+               allWhitespace = false;
+               break;
+            }
+         }
+
+         if (allWhitespace)
+         {
+            return true;
+         }
+
+         segmentStart = i + 1;
+      }
+
+      return false;
+   }
+
+   private static bool TryResolveParameterlessConstructor(
+      INamedTypeSymbol typeSymbol,
+      out bool setsRequiredMembers)
+   {
+      setsRequiredMembers = false;
       var constructors = typeSymbol.InstanceConstructors;
+      IMethodSymbol? optionalCandidate = null;
+      var optionalCount = 0;
 
       for (var i = 0; i < constructors.Length; i++)
       {
-         var parameters = constructors[i].Parameters;
+         var ctor = constructors[i];
+         var parameters = ctor.Parameters;
+
+         if (parameters.Length == 0)
+         {
+            setsRequiredMembers = HasSetsRequiredMembersAttribute(ctor);
+            return true;
+         }
+
          var allOptional = true;
 
          for (var j = 0; j < parameters.Length; j++)
@@ -271,11 +339,130 @@ public sealed partial class SecretsGenerator
 
          if (allOptional)
          {
+            optionalCandidate = ctor;
+            optionalCount++;
+         }
+      }
+
+      if (optionalCount == 1 && optionalCandidate is not null)
+      {
+         setsRequiredMembers = HasSetsRequiredMembersAttribute(optionalCandidate);
+         return true;
+      }
+
+      return false;
+   }
+
+   private static bool HasSetsRequiredMembersAttribute(IMethodSymbol ctor)
+   {
+      var attrs = ctor.GetAttributes();
+
+      for (var i = 0; i < attrs.Length; i++)
+      {
+         var attrClass = attrs[i].AttributeClass;
+
+         if (attrClass is not null
+            && string.Equals(attrClass.Name, "SetsRequiredMembersAttribute", StringComparison.Ordinal)
+            && string.Equals(attrClass.ContainingNamespace?.ToDisplayString(), "System.Diagnostics.CodeAnalysis", StringComparison.Ordinal))
+         {
             return true;
          }
       }
 
       return false;
+   }
+
+   private static void ValidateConflictingAndRequiredMembers(
+      TypeDeclarationSyntax typeSyntax,
+      INamedTypeSymbol typeSymbol,
+      bool parameterlessCtorSetsRequired,
+      DiagnosticBuilder<SecretSectionSpec> diagnostics)
+   {
+      var fallbackLocation = typeSyntax.Identifier.GetLocation();
+      var declaredMembers = typeSymbol.GetMembers();
+
+      for (var i = 0; i < declaredMembers.Length; i++)
+      {
+         var member = declaredMembers[i];
+
+         if (member.IsImplicitlyDeclared)
+         {
+            continue;
+         }
+
+         var memberLocation = member.Locations.Length > 0 ? member.Locations[0] : fallbackLocation;
+
+         if (member is IMethodSymbol method)
+         {
+            if (method.MethodKind == MethodKind.Ordinary)
+            {
+               if (string.Equals(method.Name, "ToString", StringComparison.Ordinal) && method.Parameters.Length == 0)
+               {
+                  diagnostics.Add(ConflictingMemberRule.Id, memberLocation, typeSymbol.Name, "ToString()");
+               }
+               else if (string.Equals(method.Name, "Dispose", StringComparison.Ordinal) && method.Parameters.Length == 0)
+               {
+                  diagnostics.Add(ConflictingMemberRule.Id, memberLocation, typeSymbol.Name, "Dispose()");
+               }
+               else if ((string.Equals(method.Name, "LoadAsync", StringComparison.Ordinal)
+                     || string.Equals(method.Name, "ReloadAsync", StringComparison.Ordinal))
+                  && method.Parameters.Length is 1 or 2)
+               {
+                  diagnostics.Add(ConflictingMemberRule.Id, memberLocation, typeSymbol.Name, method.Name);
+               }
+            }
+         }
+         else if (member.Name is "IsDisposed" or "LoadedVersions" or "SecretPaths" or "_secretsDisposed")
+         {
+            diagnostics.Add(ConflictingMemberRule.Id, memberLocation, typeSymbol.Name, member.Name);
+         }
+
+         if (!parameterlessCtorSetsRequired)
+         {
+            if (member is IPropertySymbol prop && prop.IsRequired && FindSecretPropertyAttribute(prop) is null)
+            {
+               diagnostics.Add(RequiredNonSecretMemberRule.Id, memberLocation, typeSymbol.Name, prop.Name);
+            }
+            else if (member is IFieldSymbol field && field.IsRequired)
+            {
+               diagnostics.Add(RequiredNonSecretMemberRule.Id, memberLocation, typeSymbol.Name, field.Name);
+            }
+         }
+      }
+
+      var baseType = typeSymbol.BaseType;
+
+      while (baseType is not null && baseType.SpecialType != SpecialType.System_Object)
+      {
+         var baseMembers = baseType.GetMembers();
+
+         for (var i = 0; i < baseMembers.Length; i++)
+         {
+            var baseMember = baseMembers[i];
+
+            if (baseMember is IMethodSymbol baseMethod
+               && baseMethod.IsSealed
+               && string.Equals(baseMethod.Name, "ToString", StringComparison.Ordinal)
+               && baseMethod.Parameters.Length == 0)
+            {
+               diagnostics.Add(ConflictingMemberRule.Id, fallbackLocation, typeSymbol.Name, "ToString()");
+            }
+
+            if (!parameterlessCtorSetsRequired)
+            {
+               if (baseMember is IPropertySymbol baseProp && baseProp.IsRequired)
+               {
+                  diagnostics.Add(RequiredNonSecretMemberRule.Id, fallbackLocation, typeSymbol.Name, baseProp.Name);
+               }
+               else if (baseMember is IFieldSymbol baseField && baseField.IsRequired)
+               {
+                  diagnostics.Add(RequiredNonSecretMemberRule.Id, fallbackLocation, typeSymbol.Name, baseField.Name);
+               }
+            }
+         }
+
+         baseType = baseType.BaseType;
+      }
    }
 
    private static ContainingTypeSpec[] CollectContainingTypes(
@@ -308,7 +495,7 @@ public sealed partial class SecretsGenerator
 
          var declarationName = FormatTypeDeclarationName(parentSymbol);
          var hintSegment = parentSymbol.Arity > 0
-            ? string.Concat(parentSymbol.Name, "_", parentSymbol.Arity.ToString(CultureInfo.InvariantCulture))
+            ? string.Concat(parentSymbol.Name, "-", parentSymbol.Arity.ToString(CultureInfo.InvariantCulture))
             : parentSymbol.Name;
 
          list.Add(new ContainingTypeSpec(
@@ -459,7 +646,7 @@ public sealed partial class SecretsGenerator
       for (var i = 0; i < containingTypes.Length; i++)
       {
          sb.Append(containingTypes[i].HintSegment);
-         sb.Append('.');
+         sb.Append('+');
       }
 
       sb.Append(typeName);

@@ -157,7 +157,7 @@ public sealed class MacProtector
       Span<byte> destination)
    {
       var nameBytesLen = Encoding.UTF8.GetByteCount(keyName);
-      var infoLen = 10 + 4 + nameBytesLen + 4 + context.Length;
+      var infoLen = checked(10 + 4 + nameBytesLen + 4 + context.Length);
       Span<byte> info = infoLen <= 256 ? stackalloc byte[infoLen] : new byte[infoLen];
 
       "BSKM-HMAC:"u8.CopyTo(info);

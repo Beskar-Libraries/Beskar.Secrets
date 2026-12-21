@@ -30,6 +30,7 @@ public sealed class VaultSecretKeyRing : IKeyRing
    private readonly Lock _saltGate = new();
    private readonly byte[] _domainSalt;
    private readonly bool _leaveOpen;
+   private readonly bool _bindAlgorithmInKeyDerivation;
    private bool _disposed;
 
    /// <summary>Initializes a new <see cref="VaultSecretKeyRing"/> over <paramref name="vault"/>.</summary>
@@ -44,6 +45,24 @@ public sealed class VaultSecretKeyRing : IKeyRing
       KeyPurpose purpose = KeyPurpose.EnvelopeEncryption,
       ReadOnlySpan<byte> domainSalt = default,
       bool leaveOpen = true)
+      : this(vault, algorithm, purpose, domainSalt, leaveOpen, bindAlgorithmInKeyDerivation: false)
+   {
+   }
+
+   /// <summary>Initializes a new <see cref="VaultSecretKeyRing"/> over <paramref name="vault"/> with optional algorithm binding in HKDF key derivation.</summary>
+   /// <param name="vault">Backing secret vault storing versioned secret material.</param>
+   /// <param name="algorithm">Default AEAD cipher algorithm associated with derived keys.</param>
+   /// <param name="purpose">Cryptographic purpose enforced on all derived keys (domain-separated via HKDF info).</param>
+   /// <param name="domainSalt">Optional custom HKDF salt for domain separation across environments or tenants.</param>
+   /// <param name="leaveOpen">When <see langword="true"/>, disposing this adapter does not dispose <paramref name="vault"/>.</param>
+   /// <param name="bindAlgorithmInKeyDerivation">When <see langword="true"/>, binds <paramref name="algorithm"/> into the HKDF v2 info context so identical secret material derives distinct keys per cipher algorithm.</param>
+   public VaultSecretKeyRing(
+      ISecretVault vault,
+      CipherAlgorithm algorithm,
+      KeyPurpose purpose,
+      ReadOnlySpan<byte> domainSalt,
+      bool leaveOpen,
+      bool bindAlgorithmInKeyDerivation)
    {
       ArgumentNullException.ThrowIfNull(vault);
 
@@ -62,6 +81,7 @@ public sealed class VaultSecretKeyRing : IKeyRing
       _purpose = purpose;
       _domainSalt = domainSalt.IsEmpty ? DefaultSalt.ToArray() : domainSalt.ToArray();
       _leaveOpen = leaveOpen;
+      _bindAlgorithmInKeyDerivation = bindAlgorithmInKeyDerivation;
    }
 
    /// <inheritdoc />
@@ -135,18 +155,27 @@ public sealed class VaultSecretKeyRing : IKeyRing
             $"VaultSecretKeyRing is bound to algorithm '{_algorithm.ToFastString()}', requested '{newAlgorithm.Value}'."));
       }
 
-      var metaResult = await _vault.GetMetadataAsync(keyName, ct).ConfigureAwait(false);
+      var versionsResult = await _vault.GetVersionsAsync(keyName, ct).ConfigureAwait(false);
 
-      if (metaResult.Failed)
+      if (versionsResult.Failed)
       {
-         return new(MapMetadataError(keyName, metaResult.Error));
+         return new(MapMetadataError(keyName, versionsResult.Error));
       }
+
+      var versions = versionsResult.Success!;
+
+      if (versions.Count == 0)
+      {
+         return new(SecretError.KeyNotFound(keyName));
+      }
+
+      var currentHeadVersion = versions[^1].Version;
 
       using var randomMaterial = SecretLease.CreateRandom(AeadCipher.KeySizeBytes);
       var setResult = await _vault.SetAsync(
          keyName,
          randomMaterial.AsMemory(),
-         SecretPutOptions.ForEncryptionKey(timeToLive: lifetime, expectedVersion: metaResult.Success.Version),
+         SecretPutOptions.ForEncryptionKey(timeToLive: lifetime, expectedVersion: currentHeadVersion),
          ct).ConfigureAwait(false);
 
       if (setResult.Failed)
@@ -178,14 +207,28 @@ public sealed class VaultSecretKeyRing : IKeyRing
 
       if (!allowRevokeActive)
       {
-         var metaResult = await _vault.GetMetadataAsync(keyName, ct).ConfigureAwait(false);
+         var versionsResult = await _vault.GetVersionsAsync(keyName, ct).ConfigureAwait(false);
 
-         if (metaResult.Failed)
+         if (versionsResult.Failed)
          {
-            return new(MapMetadataError(keyName, metaResult.Error));
+            return new(MapMetadataError(keyName, versionsResult.Error));
          }
 
-         if (metaResult.Success.Version == version)
+         var versions = versionsResult.Success!;
+
+         if (versions.Count == 0)
+         {
+            return new(SecretError.KeyNotFound(keyName, version));
+         }
+
+         var latest = versions[^1];
+
+         if (version > latest.Version)
+         {
+            return new(SecretError.KeyNotFound(keyName, version));
+         }
+
+         if (!latest.IsDestroyed && !latest.IsDeleted && latest.Version == version)
          {
             return new(SecretError.OperationGuarded(
                $"Refusing to revoke active primary secret key '{keyName}' version {version.ToString(CultureInfo.InvariantCulture)}. Rotate to a new version first, or pass allowRevokeActive: true."));
@@ -289,17 +332,12 @@ public sealed class VaultSecretKeyRing : IKeyRing
 
       DeriveKeyBytes(entry.Lease.AsSpan(), nameString, entry.Metadata.Version, destination[..AeadCipher.KeySizeBytes]);
 
-      var primaryMeta = _vault.GetMetadataAsync(nameString).GetAwaiter().GetResult();
-      var state = primaryMeta.IsSuccess && primaryMeta.Success.Version == entry.Metadata.Version
-         ? KeyVersionState.Active
-         : KeyVersionState.DecryptOnly;
-
       return new(new KeyVersionInfo(
          entry.Metadata.Name,
          entry.Metadata.Version,
          _algorithm,
          _purpose,
-         state,
+         KeyVersionState.DecryptOnly,
          entry.Metadata.CreatedAt,
          entry.Metadata.ExpiresAt));
    }
@@ -402,13 +440,28 @@ public sealed class VaultSecretKeyRing : IKeyRing
       Span<byte> destination)
    {
       var nameByteCount = Encoding.UTF8.GetByteCount(secretName);
-      var infoLen = 10 + 1 + nameByteCount + 4;
+      var extraAlgByte = _bindAlgorithmInKeyDerivation ? 1 : 0;
+      var infoLen = checked(10 + extraAlgByte + 1 + nameByteCount + 4);
       var info = infoLen <= 256 ? stackalloc byte[infoLen] : new byte[infoLen];
 
-      "BSK-VSKR1:"u8.CopyTo(info);
-      info[10] = (byte)_purpose;
-      Encoding.UTF8.GetBytes(secretName, info.Slice(11, nameByteCount));
-      BinaryPrimitives.WriteUInt32BigEndian(info.Slice(11 + nameByteCount, 4), version);
+      var offset = 0;
+
+      if (_bindAlgorithmInKeyDerivation)
+      {
+         "BSK-VSKR2:"u8.CopyTo(info);
+         offset = 10;
+         info[offset++] = (byte)_algorithm;
+      }
+      else
+      {
+         "BSK-VSKR1:"u8.CopyTo(info);
+         offset = 10;
+      }
+
+      info[offset++] = (byte)_purpose;
+      Encoding.UTF8.GetBytes(secretName, info.Slice(offset, nameByteCount));
+      offset += nameByteCount;
+      BinaryPrimitives.WriteUInt32BigEndian(info.Slice(offset, 4), version);
 
       lock (_saltGate)
       {

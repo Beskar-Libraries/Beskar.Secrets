@@ -252,6 +252,29 @@ public static class ShamirSecretSharing
    public static Result<ShamirShareHeader, SecretError> InspectShare(ReadOnlySpan<byte> shareBytes)
       => ParseShareHeader(shareBytes);
 
+   internal static bool HaveMatchingCommitment(ReadOnlySpan<byte> shareA, ReadOnlySpan<byte> shareB)
+   {
+      var headerA = ParseShareHeader(shareA);
+      var headerB = ParseShareHeader(shareB);
+
+      if (headerA.Failed || headerB.Failed)
+      {
+         return false;
+      }
+
+      if (headerA.Success.Threshold != headerB.Success.Threshold
+         || headerA.Success.TotalShares != headerB.Success.TotalShares
+         || headerA.Success.SecretLength != headerB.Success.SecretLength)
+      {
+         return false;
+      }
+
+      var commitmentOffset = HeaderSizeBytes + headerA.Success.SecretLength + BlindingSaltSizeBytes;
+      return CryptographicOperations.FixedTimeEquals(
+         shareA.Slice(commitmentOffset, ChecksumSizeBytes),
+         shareB.Slice(commitmentOffset, ChecksumSizeBytes));
+   }
+
    private static void ComputeCommitment(
       ReadOnlySpan<byte> blindingSalt,
       byte threshold,

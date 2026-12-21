@@ -55,6 +55,9 @@ public sealed class AsymmetricSigningKeyRing : IDisposable
          return new(SecretError.InvalidArgument("Key lifetime must be positive when specified."));
       }
 
+      SigningPublicKeyInfo createdCopy;
+      SecretAuditEvent? pendingAudit = null;
+
       lock (_gate)
       {
          ThrowIfDisposed();
@@ -64,21 +67,25 @@ public sealed class AsymmetricSigningKeyRing : IDisposable
             return new(SecretError.VersionConflict($"Signing key '{keyName}' already exists."));
          }
 
+         var now = _timeProvider.GetUtcNow();
+
+         if (!TryComputeExpiresAt(now, lifetime, out var expiresAt))
+         {
+            return new(SecretError.InvalidArgument("Key lifetime exceeds maximum representable timestamp."));
+         }
+
          var ecdsa = CreateEcdsa(algorithm);
          var committed = false;
 
          try
          {
-            var now = _timeProvider.GetUtcNow();
-            DateTimeOffset? expiresAt = lifetime.HasValue ? now.Add(lifetime.Value) : null;
             var spki = ecdsa.ExportSubjectPublicKeyInfo();
             var info = new SigningPublicKeyInfo(keyName, 1, algorithm, KeyVersionState.Active, now, expiresAt, spki);
 
             _keys[keyName] = [new AsymmetricKeyRecord(info, ecdsa)];
             committed = true;
-
-            EmitAudit(SecretAuditAction.KeyCreated, keyName, 1, succeeded: true);
-            return new(ClonePublicKeyInfo(info));
+            createdCopy = ClonePublicKeyInfo(info);
+            pendingAudit = CreateAuditEvent(now, SecretAuditAction.KeyCreated, keyName, 1, succeeded: true);
          }
          finally
          {
@@ -88,6 +95,9 @@ public sealed class AsymmetricSigningKeyRing : IDisposable
             }
          }
       }
+
+      RecordAuditIfPresent(pendingAudit);
+      return new(createdCopy);
    }
 
    /// <summary>Rotates a signing key family to a new active version while keeping older versions available for signature verification.</summary>
@@ -105,6 +115,9 @@ public sealed class AsymmetricSigningKeyRing : IDisposable
       {
          return new(SecretError.InvalidArgument("Key lifetime must be positive when specified."));
       }
+
+      SigningPublicKeyInfo rotatedCopy;
+      SecretAuditEvent? pendingAudit = null;
 
       lock (_gate)
       {
@@ -129,14 +142,19 @@ public sealed class AsymmetricSigningKeyRing : IDisposable
             return new(SecretError.Create(SecretErrorCode.UnsupportedAlgorithm, "Unsupported signing algorithm."));
          }
 
+         var now = _timeProvider.GetUtcNow();
+
+         if (!TryComputeExpiresAt(now, lifetime, out var expiresAt))
+         {
+            return new(SecretError.InvalidArgument("Key lifetime exceeds maximum representable timestamp."));
+         }
+
          var ecdsa = CreateEcdsa(algorithm);
          var committed = false;
 
          try
          {
             var nextVersion = latest.Info.Version + 1;
-            var now = _timeProvider.GetUtcNow();
-            DateTimeOffset? expiresAt = lifetime.HasValue ? now.Add(lifetime.Value) : null;
             var spki = ecdsa.ExportSubjectPublicKeyInfo();
             var info = new SigningPublicKeyInfo(keyName, nextVersion, algorithm, KeyVersionState.Active, now, expiresAt, spki);
 
@@ -152,9 +170,8 @@ public sealed class AsymmetricSigningKeyRing : IDisposable
             committed = true;
 
             SecretMetrics.RecordKeyRotation(keyName);
-            EmitAudit(SecretAuditAction.KeyRotated, keyName, nextVersion, succeeded: true);
-
-            return new(ClonePublicKeyInfo(info));
+            rotatedCopy = ClonePublicKeyInfo(info);
+            pendingAudit = CreateAuditEvent(now, SecretAuditAction.KeyRotated, keyName, nextVersion, succeeded: true);
          }
          finally
          {
@@ -164,6 +181,9 @@ public sealed class AsymmetricSigningKeyRing : IDisposable
             }
          }
       }
+
+      RecordAuditIfPresent(pendingAudit);
+      return new(rotatedCopy);
    }
 
    /// <summary>
@@ -176,6 +196,9 @@ public sealed class AsymmetricSigningKeyRing : IDisposable
       {
          return new(SecretError.InvalidArgument("Key name must not be empty."));
       }
+
+      VoidResult<SecretError> result;
+      SecretAuditEvent? pendingAudit = null;
 
       lock (_gate)
       {
@@ -196,17 +219,21 @@ public sealed class AsymmetricSigningKeyRing : IDisposable
          if (!allowRevokeActive && record.Info.State == KeyVersionState.Active)
          {
             SecretMetrics.RecordGuardedOperation("revoke_active_signing_key");
-            EmitAudit(SecretAuditAction.OperationGuarded, keyName, version, succeeded: false, SecretErrorCode.OperationGuarded);
-            return new(SecretError.OperationGuarded(
+            pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.OperationGuarded, keyName, version, succeeded: false, SecretErrorCode.OperationGuarded);
+            result = new(SecretError.OperationGuarded(
                $"Refusing to revoke active primary signing key '{keyName}' version {version.ToString(CultureInfo.InvariantCulture)}. Rotate first, or pass allowRevokeActive: true."));
          }
-
-         record.Info = record.Info with { State = KeyVersionState.Revoked };
-         record.Key.Dispose();
-         EmitAudit(SecretAuditAction.KeyRevoked, keyName, version, succeeded: true);
-
-         return new();
+         else
+         {
+            record.Info = record.Info with { State = KeyVersionState.Revoked };
+            record.Key.Dispose();
+            pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.KeyRevoked, keyName, version, succeeded: true);
+            result = new();
+         }
       }
+
+      RecordAuditIfPresent(pendingAudit);
+      return result;
    }
 
    /// <summary>Signs <paramref name="data"/> using the active primary key version and returns a self-describing versioned signature (<c>BSKG</c>).</summary>
@@ -216,6 +243,9 @@ public sealed class AsymmetricSigningKeyRing : IDisposable
       {
          return new(SecretError.InvalidArgument("Key name must not be empty."));
       }
+
+      Result<byte[], SecretError> result;
+      SecretAuditEvent? pendingAudit = null;
 
       lock (_gate)
       {
@@ -230,34 +260,40 @@ public sealed class AsymmetricSigningKeyRing : IDisposable
 
          if (primary is null)
          {
-            EmitAudit(SecretAuditAction.AccessDenied, keyName, 0, succeeded: false, SecretErrorCode.KeyRevoked);
-            return new(SecretError.Create(SecretErrorCode.KeyRevoked, $"Signing key '{keyName}' has no active version."));
+            pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.AccessDenied, keyName, 0, succeeded: false, SecretErrorCode.KeyRevoked);
+            result = new(SecretError.Create(SecretErrorCode.KeyRevoked, $"Signing key '{keyName}' has no active version."));
          }
-
-         if (primary.Info.ExpiresAt.HasValue && _timeProvider.GetUtcNow() >= primary.Info.ExpiresAt.Value)
+         else if (primary.Info.ExpiresAt.HasValue && _timeProvider.GetUtcNow() >= primary.Info.ExpiresAt.Value)
          {
-            EmitAudit(SecretAuditAction.AccessDenied, keyName, primary.Info.Version, succeeded: false, SecretErrorCode.KeyExpired);
-            return new(SecretError.Create(
+            pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.AccessDenied, keyName, primary.Info.Version, succeeded: false, SecretErrorCode.KeyExpired);
+            result = new(SecretError.Create(
                SecretErrorCode.KeyExpired,
                $"Signing key '{keyName}' version {primary.Info.Version.ToString(CultureInfo.InvariantCulture)} has expired."));
          }
-
-         var hashAlg = GetHashAlgorithm(primary.Info.Algorithm);
-         var sigSize = GetIeeeP1363SignatureLength(primary.Info.Algorithm);
-         var output = new byte[10 + sigSize];
-
-         BinaryPrimitives.WriteUInt32BigEndian(output.AsSpan(0, 4), SigMagic);
-         output[4] = SigFormatVersion;
-         output[5] = (byte)primary.Info.Algorithm;
-         BinaryPrimitives.WriteUInt32BigEndian(output.AsSpan(6, 4), primary.Info.Version);
-
-         if (!primary.Key.TrySignData(data, output.AsSpan(10, sigSize), hashAlg, DSASignatureFormat.IeeeP1363FixedFieldConcatenation, out var written) || written != sigSize)
+         else
          {
-            return new(SecretError.CorruptedData("Failed to produce ECDSA signature."));
-         }
+            var hashAlg = GetHashAlgorithm(primary.Info.Algorithm);
+            var sigSize = GetIeeeP1363SignatureLength(primary.Info.Algorithm);
+            var output = new byte[10 + sigSize];
 
-         return new(output);
+            BinaryPrimitives.WriteUInt32BigEndian(output.AsSpan(0, 4), SigMagic);
+            output[4] = SigFormatVersion;
+            output[5] = (byte)primary.Info.Algorithm;
+            BinaryPrimitives.WriteUInt32BigEndian(output.AsSpan(6, 4), primary.Info.Version);
+
+            if (!primary.Key.TrySignData(data, output.AsSpan(10, sigSize), hashAlg, DSASignatureFormat.IeeeP1363FixedFieldConcatenation, out var written) || written != sigSize)
+            {
+               result = new(SecretError.CorruptedData("Failed to produce ECDSA signature."));
+            }
+            else
+            {
+               result = new(output);
+            }
+         }
       }
+
+      RecordAuditIfPresent(pendingAudit);
+      return result;
    }
 
    /// <summary>Verifies a versioned <c>BSKG</c> signature against the key version embedded in the signature header.</summary>
@@ -285,6 +321,8 @@ public sealed class AsymmetricSigningKeyRing : IDisposable
       var algorithm = (SigningAlgorithm)signature[5];
       var keyVersion = BinaryPrimitives.ReadUInt32BigEndian(signature[6..10]);
       var rawSig = signature[10..];
+      Result<uint, SecretError> result;
+      SecretAuditEvent? pendingAudit = null;
 
       lock (_gate)
       {
@@ -305,30 +343,36 @@ public sealed class AsymmetricSigningKeyRing : IDisposable
          if (record.Info.State == KeyVersionState.Revoked)
          {
             SecretMetrics.RecordAuthFailure("sig_revoked");
-            EmitAudit(SecretAuditAction.AccessDenied, keyName, keyVersion, succeeded: false, SecretErrorCode.KeyRevoked);
-            return new(SecretError.Create(
+            pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.AccessDenied, keyName, keyVersion, succeeded: false, SecretErrorCode.KeyRevoked);
+            result = new(SecretError.Create(
                SecretErrorCode.KeyRevoked,
                $"Signing key '{keyName}' version {keyVersion.ToString(CultureInfo.InvariantCulture)} is revoked."));
          }
-
-         if (record.Info.Algorithm != algorithm)
+         else if (record.Info.Algorithm != algorithm)
          {
             SecretMetrics.RecordAuthFailure("sig_alg_mismatch");
-            EmitAudit(SecretAuditAction.AccessDenied, keyName, keyVersion, succeeded: false, SecretErrorCode.AuthenticationFailed);
-            return new(SecretError.AuthenticationFailed("Signature algorithm mismatch."));
+            pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.AccessDenied, keyName, keyVersion, succeeded: false, SecretErrorCode.AuthenticationFailed);
+            result = new(SecretError.AuthenticationFailed("Signature algorithm mismatch."));
          }
-
-         var valid = record.Key.VerifyData(data, rawSig, GetHashAlgorithm(algorithm), DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
-
-         if (!valid)
+         else
          {
-            SecretMetrics.RecordAuthFailure("sig_invalid");
-            EmitAudit(SecretAuditAction.AccessDenied, keyName, keyVersion, succeeded: false, SecretErrorCode.AuthenticationFailed);
-            return new(SecretError.AuthenticationFailed("Asymmetric signature verification failed."));
-         }
+            var valid = record.Key.VerifyData(data, rawSig, GetHashAlgorithm(algorithm), DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
 
-         return new(keyVersion);
+            if (!valid)
+            {
+               SecretMetrics.RecordAuthFailure("sig_invalid");
+               pendingAudit = CreateAuditEvent(_timeProvider.GetUtcNow(), SecretAuditAction.AccessDenied, keyName, keyVersion, succeeded: false, SecretErrorCode.AuthenticationFailed);
+               result = new(SecretError.AuthenticationFailed("Asymmetric signature verification failed."));
+            }
+            else
+            {
+               result = new(keyVersion);
+            }
+         }
       }
+
+      RecordAuditIfPresent(pendingAudit);
+      return result;
    }
 
    /// <summary>Exports all non-revoked public keys for a key family (suitable for publishing a JWKS endpoint).</summary>
@@ -389,6 +433,42 @@ public sealed class AsymmetricSigningKeyRing : IDisposable
    private static SigningPublicKeyInfo ClonePublicKeyInfo(in SigningPublicKeyInfo info)
       => info with { SubjectPublicKeyInfo = info.SubjectPublicKeyInfo.ToArray() };
 
+   private static bool TryComputeExpiresAt(DateTimeOffset now, TimeSpan? lifetime, out DateTimeOffset? expiresAt)
+   {
+      if (!lifetime.HasValue)
+      {
+         expiresAt = null;
+         return true;
+      }
+
+      if (lifetime.Value <= TimeSpan.Zero || lifetime.Value > DateTimeOffset.MaxValue - now)
+      {
+         expiresAt = null;
+         return false;
+      }
+
+      expiresAt = now.Add(lifetime.Value);
+      return true;
+   }
+
+   private static SecretAuditEvent CreateAuditEvent(
+      DateTimeOffset timestamp,
+      SecretAuditAction action,
+      string target,
+      uint version,
+      bool succeeded,
+      SecretErrorCode errorCode = SecretErrorCode.None)
+      => new(timestamp, action, target, version, succeeded, errorCode);
+
+   private void RecordAuditIfPresent(SecretAuditEvent? auditEvent)
+   {
+      if (auditEvent.HasValue)
+      {
+         var evt = auditEvent.Value;
+         _auditSink.Record(in evt);
+      }
+   }
+
    private static ECDsa CreateEcdsa(SigningAlgorithm algorithm) => algorithm switch
    {
       SigningAlgorithm.EcdsaP256Sha256 => ECDsa.Create(ECCurve.NamedCurves.nistP256),
@@ -434,17 +514,6 @@ public sealed class AsymmetricSigningKeyRing : IDisposable
       }
 
       return null;
-   }
-
-   private void EmitAudit(
-      SecretAuditAction action,
-      string target,
-      uint version,
-      bool succeeded,
-      SecretErrorCode errorCode = SecretErrorCode.None)
-   {
-      var evt = new SecretAuditEvent(_timeProvider.GetUtcNow(), action, target, version, succeeded, errorCode);
-      _auditSink.Record(in evt);
    }
 
    private void ThrowIfDisposed()

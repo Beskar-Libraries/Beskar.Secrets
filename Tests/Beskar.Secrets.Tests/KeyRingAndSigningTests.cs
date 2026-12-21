@@ -394,4 +394,94 @@ public sealed class KeyRingAndSigningTests
       await Assert.That(reuseOnClone.Failed).IsTrue();
       await Assert.That(reuseOnClone.Error.Code).IsEqualTo(SecretErrorCode.OperationGuarded);
    }
+
+   [Test]
+   public async Task InMemoryKeyRingRestoreBinarySnapshotEnforcesStrictStructuralInvariants()
+   {
+      using var ring = new InMemoryKeyRing();
+      var validMaterial = new byte[32];
+      RandomNumberGenerator.Fill(validMaterial);
+
+      var twoActive = BuildKeyRingSnapshot(
+      [
+         ("k1", 1u, CipherAlgorithm.Aes256Gcm, KeyPurpose.EnvelopeEncryption, KeyVersionState.Active, validMaterial),
+         ("k1", 2u, CipherAlgorithm.Aes256Gcm, KeyPurpose.EnvelopeEncryption, KeyVersionState.Active, validMaterial)
+      ]);
+      await Assert.That(ring.RestoreBinarySnapshot(twoActive).Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+
+      var mixedPurpose = BuildKeyRingSnapshot(
+      [
+         ("k1", 1u, CipherAlgorithm.Aes256Gcm, KeyPurpose.EnvelopeEncryption, KeyVersionState.DecryptOnly, validMaterial),
+         ("k1", 2u, CipherAlgorithm.Aes256Gcm, KeyPurpose.SymmetricSigning, KeyVersionState.Active, validMaterial)
+      ]);
+      await Assert.That(ring.RestoreBinarySnapshot(mixedPurpose).Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+
+      var revokedWithMaterial = BuildKeyRingSnapshot(
+      [
+         ("k1", 1u, CipherAlgorithm.Aes256Gcm, KeyPurpose.EnvelopeEncryption, KeyVersionState.Revoked, validMaterial)
+      ]);
+      await Assert.That(ring.RestoreBinarySnapshot(revokedWithMaterial).Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+
+      var activeWithoutMaterial = BuildKeyRingSnapshot(
+      [
+         ("k1", 1u, CipherAlgorithm.Aes256Gcm, KeyPurpose.EnvelopeEncryption, KeyVersionState.Active, [])
+      ]);
+      await Assert.That(ring.RestoreBinarySnapshot(activeWithoutMaterial).Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+
+      var duplicateVersions = BuildKeyRingSnapshot(
+      [
+         ("k1", 1u, CipherAlgorithm.Aes256Gcm, KeyPurpose.EnvelopeEncryption, KeyVersionState.DecryptOnly, validMaterial),
+         ("k1", 1u, CipherAlgorithm.Aes256Gcm, KeyPurpose.EnvelopeEncryption, KeyVersionState.Active, validMaterial)
+      ]);
+      await Assert.That(ring.RestoreBinarySnapshot(duplicateVersions).Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+   }
+
+   [Test]
+   public async Task KeyRingsRejectOverflowingLifetimesWithoutThrowing()
+   {
+      var clock = new FakeTimeProvider(new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero));
+      using var symRing = new InMemoryKeyRing(clock);
+      using var asymRing = new AsymmetricSigningKeyRing(clock);
+
+      await Assert.That(symRing.CreateKey("k", lifetime: TimeSpan.MaxValue).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+      await Assert.That(symRing.CreateKey("k").IsSuccess).IsTrue();
+      await Assert.That(symRing.RotateKey("k", lifetime: TimeSpan.MaxValue).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+
+      await Assert.That(asymRing.CreateKey("s", lifetime: TimeSpan.MaxValue).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+      await Assert.That(asymRing.CreateKey("s").IsSuccess).IsTrue();
+      await Assert.That(asymRing.RotateKey("s", lifetime: TimeSpan.MaxValue).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+   }
+
+   private static byte[] BuildKeyRingSnapshot((string Name, uint Version, CipherAlgorithm Alg, KeyPurpose Purpose, KeyVersionState State, byte[] KeyBytes)[] entries)
+   {
+      using var ms = new MemoryStream();
+      Span<byte> buf4 = stackalloc byte[4];
+      Span<byte> buf8 = stackalloc byte[8];
+
+      System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(buf4, 0x4B524E47u);
+      ms.Write(buf4);
+      ms.WriteByte(1);
+      System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(buf4, entries.Length);
+      ms.Write(buf4);
+
+      foreach (var e in entries)
+      {
+         var nameBytes = Encoding.UTF8.GetBytes(e.Name);
+         System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(buf4, nameBytes.Length);
+         ms.Write(buf4);
+         ms.Write(nameBytes);
+         System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(buf4, e.Version);
+         ms.Write(buf4);
+         ms.WriteByte((byte)e.Alg);
+         ms.WriteByte((byte)e.Purpose);
+         ms.WriteByte((byte)e.State);
+         System.Buffers.Binary.BinaryPrimitives.WriteInt64BigEndian(buf8, DateTimeOffset.UnixEpoch.UtcTicks);
+         ms.Write(buf8);
+         ms.WriteByte(0);
+         ms.WriteByte((byte)e.KeyBytes.Length);
+         ms.Write(e.KeyBytes);
+      }
+
+      return ms.ToArray();
+   }
 }

@@ -227,6 +227,39 @@ public sealed class PinnedSecretBufferTests
       }
    }
 
+   [Test]
+   public async Task UseSpanUseMutableSpanAndTryCopyToSynchronizeAccessAndFailAfterDispose()
+   {
+      using var buffer = PinnedSecretBuffer.Allocate(16, attemptOsLock: false);
+
+      buffer.UseMutableSpan((byte)0x3C, static (span, fill) => span.Fill(fill));
+
+      var copied = new byte[16];
+      var readCount = 0;
+      buffer.UseSpan(copied, (span, dest) =>
+      {
+         span.CopyTo(dest);
+         readCount = span.Length;
+      });
+
+      await Assert.That(readCount).IsEqualTo(16);
+      await Assert.That(copied.All(static b => b == 0x3C)).IsTrue();
+
+      var small = new byte[4];
+      await Assert.That(buffer.TryCopyTo(small, out var smallWritten)).IsFalse();
+      await Assert.That(smallWritten).IsEqualTo(0);
+
+      var exact = new byte[16];
+      await Assert.That(buffer.TryCopyTo(exact, out var exactWritten)).IsTrue();
+      await Assert.That(exactWritten).IsEqualTo(16);
+      await Assert.That(exact.SequenceEqual(copied)).IsTrue();
+
+      buffer.Dispose();
+      await Assert.That(() => buffer.UseSpan(0, static (_, _) => { })).Throws<ObjectDisposedException>();
+      await Assert.That(() => buffer.UseMutableSpan(0, static (_, _) => { })).Throws<ObjectDisposedException>();
+      await Assert.That(() => buffer.TryCopyTo(exact, out _)).Throws<ObjectDisposedException>();
+   }
+
    private static unsafe nuint GetBufferPageAddress(PinnedSecretBuffer buffer, nuint pageSize)
    {
       fixed (byte* ptr = buffer.AsSpan())

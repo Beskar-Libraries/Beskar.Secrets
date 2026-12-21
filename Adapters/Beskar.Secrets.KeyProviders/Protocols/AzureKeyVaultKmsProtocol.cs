@@ -37,14 +37,12 @@ public sealed class AzureKeyVaultKmsProtocol : IHttpKmsProtocol
       bool allowInsecureHttp = false)
    {
       KmsUriValidation.ValidateEndpointUri(vaultUri, allowInsecureHttp, nameof(vaultUri));
-      ArgumentException.ThrowIfNullOrWhiteSpace(keyName);
-      ArgumentException.ThrowIfNullOrWhiteSpace(keyVersion);
       ArgumentException.ThrowIfNullOrWhiteSpace(algorithm);
       ArgumentException.ThrowIfNullOrWhiteSpace(apiVersion);
 
-      var baseStr = vaultUri.ToString().TrimEnd('/');
-      var escapedName = Uri.EscapeDataString(keyName);
-      var escapedVer = Uri.EscapeDataString(keyVersion);
+      var baseStr = vaultUri.AbsoluteUri.TrimEnd('/');
+      var escapedName = KmsUriValidation.ValidateAndEscapePathSegment(keyName, nameof(keyName));
+      var escapedVer = KmsUriValidation.ValidateAndEscapePathSegment(keyVersion, nameof(keyVersion));
       var escapedApi = Uri.EscapeDataString(apiVersion);
 
       _wrapUri = new Uri($"{baseStr}/keys/{escapedName}/{escapedVer}/wrapkey?api-version={escapedApi}");
@@ -135,22 +133,32 @@ public sealed class AzureKeyVaultKmsProtocol : IHttpKmsProtocol
             }
          }
 
-         var b64Url = reader.GetString();
+         var maxEscapedUtf8Len = reader.ValueSpan.Length;
 
-         if (string.IsNullOrEmpty(b64Url))
+         if (maxEscapedUtf8Len == 0)
          {
             return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Azure Key Vault unwrapkey response returned empty 'value'."));
          }
 
-         var decoded = Base64Url.DecodeFromChars(b64Url);
+         using var unescapedOwner = new SpanOwner<byte>(maxEscapedUtf8Len, clearArray: true);
+         using var decodedEscapedOwner = new SpanOwner<byte>(Base64Url.GetMaxDecodedLength(maxEscapedUtf8Len), clearArray: true);
 
          try
          {
-            return new(SecretLease.CopyFrom(decoded));
+            var unescapedLen = reader.CopyString(unescapedOwner.Span);
+
+            if (unescapedLen == 0)
+            {
+               return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Azure Key Vault unwrapkey response returned empty 'value'."));
+            }
+
+            var written = Base64Url.DecodeFromUtf8(unescapedOwner.Span[..unescapedLen], decodedEscapedOwner.Span);
+            return new(SecretLease.CopyFrom(decodedEscapedOwner.Span[..written]));
          }
          finally
          {
-            CryptographicOperations.ZeroMemory(decoded);
+            CryptographicOperations.ZeroMemory(unescapedOwner.Span);
+            CryptographicOperations.ZeroMemory(decodedEscapedOwner.Span);
          }
       }
       catch (Exception ex) when (ex is JsonException or FormatException)

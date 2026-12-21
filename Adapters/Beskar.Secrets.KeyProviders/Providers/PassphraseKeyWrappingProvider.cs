@@ -22,18 +22,29 @@ public sealed class PassphraseKeyWrappingProvider : IKeyWrappingProvider, IDispo
    private const int SaltLength = 32;
    private const int HeaderLength = 4 + 1 + 4 + SaltLength + AeadCipher.NonceSizeBytes + AeadCipher.TagSizeBytes + 4;
    private const int MinPassphraseIterations = 1_000;
+   private const int DefaultMaxAcceptedUnwrapIterations = 2_000_000;
    private const int MaxPassphraseIterations = 10_000_000;
 
    private readonly Lock _disposeGate = new();
    private readonly PinnedSecretBuffer _passphraseUtf8;
    private readonly int _passphraseLength;
    private readonly int _iterations;
+   private readonly int _maxAcceptedUnwrapIterations;
    private int _disposed;
 
    /// <summary>Initializes a new <see cref="PassphraseKeyWrappingProvider"/>.</summary>
    public PassphraseKeyWrappingProvider(
       ReadOnlySpan<char> passphrase,
       int iterations = KeyDerivation.DefaultPassphraseIterations)
+      : this(passphrase, iterations, Math.Max(DefaultMaxAcceptedUnwrapIterations, iterations))
+   {
+   }
+
+   /// <summary>Initializes a new <see cref="PassphraseKeyWrappingProvider"/> with an explicit maximum accepted unwrap iteration bound.</summary>
+   public PassphraseKeyWrappingProvider(
+      ReadOnlySpan<char> passphrase,
+      int iterations,
+      int maxAcceptedUnwrapIterations)
    {
       if (passphrase.IsEmpty)
       {
@@ -42,6 +53,8 @@ public sealed class PassphraseKeyWrappingProvider : IKeyWrappingProvider, IDispo
 
       ArgumentOutOfRangeException.ThrowIfLessThan(iterations, MinPassphraseIterations);
       ArgumentOutOfRangeException.ThrowIfGreaterThan(iterations, MaxPassphraseIterations);
+      ArgumentOutOfRangeException.ThrowIfLessThan(maxAcceptedUnwrapIterations, MinPassphraseIterations);
+      ArgumentOutOfRangeException.ThrowIfGreaterThan(maxAcceptedUnwrapIterations, MaxPassphraseIterations);
 
       var byteCount = Encoding.UTF8.GetByteCount(passphrase);
       Span<byte> utf8 = byteCount <= 256 ? stackalloc byte[byteCount] : new byte[byteCount];
@@ -58,6 +71,7 @@ public sealed class PassphraseKeyWrappingProvider : IKeyWrappingProvider, IDispo
 
       _passphraseLength = byteCount;
       _iterations = iterations;
+      _maxAcceptedUnwrapIterations = maxAcceptedUnwrapIterations;
    }
 
    /// <inheritdoc />
@@ -84,7 +98,7 @@ public sealed class PassphraseKeyWrappingProvider : IKeyWrappingProvider, IDispo
          RandomNumberGenerator.Fill(nonce);
          DeriveKek(salt, _iterations, kek);
 
-         var output = new byte[HeaderLength + plaintextKey.Length];
+         var output = new byte[checked(HeaderLength + plaintextKey.Length)];
          BinaryPrimitives.WriteUInt32BigEndian(output.AsSpan(0, 4), WireMagic);
          output[4] = WireVersion;
          BinaryPrimitives.WriteInt32BigEndian(output.AsSpan(5, 4), _iterations);
@@ -140,7 +154,7 @@ public sealed class PassphraseKeyWrappingProvider : IKeyWrappingProvider, IDispo
       var cipherLen = BinaryPrimitives.ReadInt32BigEndian(span[69..73]);
 
       if (iterations < MinPassphraseIterations
-         || iterations > MaxPassphraseIterations
+         || iterations > _maxAcceptedUnwrapIterations
          || cipherLen <= 0
          || span.Length - HeaderLength != cipherLen)
       {

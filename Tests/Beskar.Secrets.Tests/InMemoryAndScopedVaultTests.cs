@@ -1,10 +1,12 @@
 using System.Buffers.Binary;
+using System.Text;
 using Beskar.Secrets.Access;
 using Beskar.Secrets.Contracts.Enums;
 using Beskar.Secrets.Contracts.Interfaces;
 using Beskar.Secrets.Contracts.Models;
 using Beskar.Secrets.Contracts.Primitives;
 using Beskar.Secrets.Diagnostics;
+using Beskar.Secrets.Keys;
 using Beskar.Secrets.Tests.Support;
 using Beskar.Secrets.Vault;
 using TUnit.Assertions;
@@ -313,5 +315,130 @@ public sealed class InMemoryAndScopedVaultTests
    {
       public void OnChanged(in SecretChangeEvent changeEvent)
          => throw new InvalidOperationException("simulated observer fault");
+   }
+
+   [Test]
+   public async Task UndeleteRestoresSoftDeletedHistoricalVersionsEvenAfterNewerVersionWritten()
+   {
+      using var vault = new InMemorySecretVault();
+
+      await Assert.That((await vault.SetUtf8Async("k/hist", "v1-data")).IsSuccess).IsTrue();
+      await Assert.That((await vault.DeleteAsync("k/hist")).IsSuccess).IsTrue();
+      await Assert.That((await vault.SetUtf8Async("k/hist", "v2-data")).IsSuccess).IsTrue();
+      await Assert.That((await vault.GetHistoricalForDecryptionAsync("k/hist", 1)).Error.Code).IsEqualTo(SecretErrorCode.NotFound);
+
+      await Assert.That((await vault.UndeleteAsync("k/hist")).IsSuccess).IsTrue();
+
+      using var v1 = (await vault.GetHistoricalForDecryptionAsync("k/hist", 1)).Success!;
+      await Assert.That(v1.Lease.ExposeUtf8String()).IsEqualTo("v1-data");
+   }
+
+   [Test]
+   public async Task SetRejectsOverflowingTimeToLiveAndReentrantAuditSinkDoesNotDeadlock()
+   {
+      var clock = new FakeTimeProvider(new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero));
+      InMemorySecretVault? vaultRef = null;
+      InMemoryKeyRing? ringRef = null;
+      AsymmetricSigningKeyRing? asymRef = null;
+      var reentrantReads = 0;
+
+      var reentrantSink = new DelegateSecretAuditSink(evt =>
+      {
+         if (evt.Action == SecretAuditAction.SecretWritten && Interlocked.Increment(ref reentrantReads) == 1)
+         {
+            _ = vaultRef!.GetMetadata("s/reentrant");
+         }
+         else if (evt.Action == SecretAuditAction.KeyCreated && evt.Target == "k-sym")
+         {
+            _ = ringRef!.GetPrimaryKeyInfo("k-sym");
+         }
+         else if (evt.Action == SecretAuditAction.KeyCreated && evt.Target == "k-asym")
+         {
+            _ = asymRef!.ExportPublicKeys("k-asym");
+         }
+      });
+
+      using var vault = new InMemorySecretVault(clock, reentrantSink);
+      using var ring = new InMemoryKeyRing(clock, reentrantSink);
+      using var asym = new AsymmetricSigningKeyRing(clock, reentrantSink);
+      vaultRef = vault;
+      ringRef = ring;
+      asymRef = asym;
+
+      var overflowSet = await vault.SetUtf8Async("s/overflow", "x", new SecretPutOptions(TimeToLive: TimeSpan.MaxValue));
+      await Assert.That(overflowSet.Failed).IsTrue();
+      await Assert.That(overflowSet.Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+
+      await Assert.That((await vault.SetUtf8Async("s/reentrant", "ok")).IsSuccess).IsTrue();
+      await Assert.That(ring.CreateKey("k-sym").IsSuccess).IsTrue();
+      await Assert.That(asym.CreateKey("k-asym").IsSuccess).IsTrue();
+      await Assert.That(Volatile.Read(ref reentrantReads)).IsEqualTo(1);
+   }
+
+   [Test]
+   public async Task RestoreBinarySnapshotRejectsDuplicateOutOfOrderAndDestroyedWithMaterialEntries()
+   {
+      using var vault = new InMemorySecretVault();
+
+      var dupVersions = BuildSecretSnapshot(
+      [
+         ("s/dup", 1u, false, false, "a"u8.ToArray()),
+         ("s/dup", 1u, false, false, "b"u8.ToArray())
+      ]);
+      await Assert.That(vault.RestoreBinarySnapshot(dupVersions).Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+
+      var descendingVersions = BuildSecretSnapshot(
+      [
+         ("s/desc", 2u, false, false, "a"u8.ToArray()),
+         ("s/desc", 1u, false, false, "b"u8.ToArray())
+      ]);
+      await Assert.That(vault.RestoreBinarySnapshot(descendingVersions).Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+
+      var destroyedWithBytes = BuildSecretSnapshot(
+      [
+         ("s/bad", 1u, false, true, "leaked"u8.ToArray())
+      ]);
+      await Assert.That(vault.RestoreBinarySnapshot(destroyedWithBytes).Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+
+      var zeroVersion = BuildSecretSnapshot(
+      [
+         ("s/zero", 0u, false, false, "a"u8.ToArray())
+      ]);
+      await Assert.That(vault.RestoreBinarySnapshot(zeroVersion).Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+   }
+
+   private static byte[] BuildSecretSnapshot((string Name, uint Version, bool IsDeleted, bool IsDestroyed, byte[] Value)[] entries)
+   {
+      using var ms = new MemoryStream();
+      Span<byte> buf4 = stackalloc byte[4];
+      Span<byte> buf8 = stackalloc byte[8];
+
+      BinaryPrimitives.WriteUInt32BigEndian(buf4, 0x53454356u);
+      ms.Write(buf4);
+      ms.WriteByte(2);
+      BinaryPrimitives.WriteInt32BigEndian(buf4, entries.Length);
+      ms.Write(buf4);
+
+      foreach (var e in entries)
+      {
+         var nameBytes = Encoding.UTF8.GetBytes(e.Name);
+         BinaryPrimitives.WriteInt32BigEndian(buf4, nameBytes.Length);
+         ms.Write(buf4);
+         ms.Write(nameBytes);
+         BinaryPrimitives.WriteUInt32BigEndian(buf4, e.Version);
+         ms.Write(buf4);
+         BinaryPrimitives.WriteInt64BigEndian(buf8, DateTimeOffset.UnixEpoch.UtcTicks);
+         ms.Write(buf8);
+         ms.WriteByte(0);
+         ms.WriteByte(e.IsDeleted ? (byte)1 : (byte)0);
+         ms.WriteByte(e.IsDestroyed ? (byte)1 : (byte)0);
+         BinaryPrimitives.WriteInt32BigEndian(buf4, 0);
+         ms.Write(buf4);
+         BinaryPrimitives.WriteInt32BigEndian(buf4, e.Value.Length);
+         ms.Write(buf4);
+         ms.Write(e.Value);
+      }
+
+      return ms.ToArray();
    }
 }
