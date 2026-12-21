@@ -38,7 +38,7 @@ public sealed partial class SecretsGenerator
       if (typeSyntax is not ClassDeclarationSyntax
          || typeSymbol.IsStatic
          || typeSymbol.IsAbstract
-         || typeSymbol.IsGenericType
+         || typeSymbol.Arity > 0
          || !HasParameterlessConstructor(typeSymbol))
       {
          diagnostics.Add(
