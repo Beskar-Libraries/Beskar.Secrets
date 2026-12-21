@@ -51,13 +51,14 @@ public sealed class SecretAccessPolicy
          return false;
       }
 
-      var allowed = false;
+      var allowedPermissions = SecretPermission.None;
 
       for (var i = 0; i < _rules.Length; i++)
       {
          var rule = _rules[i];
+         var matchedPermissions = rule.Permissions & permission;
 
-         if ((rule.Permissions & permission) != permission)
+         if (matchedPermissions == SecretPermission.None)
          {
             continue;
          }
@@ -74,10 +75,10 @@ public sealed class SecretAccessPolicy
 
          if (rule.Effect == SecretPolicyEffect.Allow)
          {
-            allowed = true;
+            allowedPermissions |= matchedPermissions;
          }
       }
 
-      return allowed;
+      return (allowedPermissions & permission) == permission;
    }
 }

@@ -87,7 +87,14 @@ public sealed class AwsKmsRestProtocol : IHttpKmsProtocol
             return new(SecretError.CorruptedData("AWS KMS Encrypt response missing CiphertextBlob."));
          }
 
-         return new(reader.GetBytesFromBase64());
+         var blob = reader.GetBytesFromBase64();
+
+         if (blob.Length == 0)
+         {
+            return new(SecretError.CorruptedData("AWS KMS Encrypt response returned empty CiphertextBlob."));
+         }
+
+         return new(blob);
       }
       catch (Exception ex) when (ex is JsonException or FormatException)
       {
@@ -137,6 +144,12 @@ public sealed class AwsKmsRestProtocol : IHttpKmsProtocol
          if (!reader.ValueIsEscaped)
          {
             var valueSpan = reader.ValueSpan;
+
+            if (valueSpan.IsEmpty)
+            {
+               return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "AWS KMS Decrypt response returned empty Plaintext."));
+            }
+
             var maxDecoded = Base64.GetMaxDecodedFromUtf8Length(valueSpan.Length);
             using var decodedOwner = new SpanOwner<byte>(maxDecoded, clearArray: true);
 
@@ -144,7 +157,7 @@ public sealed class AwsKmsRestProtocol : IHttpKmsProtocol
             {
                var status = Base64.DecodeFromUtf8(valueSpan, decodedOwner.Span, out _, out var written);
 
-               if (status != OperationStatus.Done)
+               if (status != OperationStatus.Done || written == 0)
                {
                   return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Failed to base64-decode AWS KMS Decrypt response."));
                }
@@ -158,6 +171,11 @@ public sealed class AwsKmsRestProtocol : IHttpKmsProtocol
          }
 
          var fallback = reader.GetBytesFromBase64();
+
+         if (fallback.Length == 0)
+         {
+            return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "AWS KMS Decrypt response returned empty Plaintext."));
+         }
 
          try
          {

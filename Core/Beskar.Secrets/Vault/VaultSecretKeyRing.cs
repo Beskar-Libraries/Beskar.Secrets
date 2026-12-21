@@ -171,6 +171,12 @@ public sealed class VaultSecretKeyRing : IKeyRing
       }
 
       using var entry = readResult.Success!;
+
+      if (entry.Lease.Length == 0)
+      {
+         return new(SecretError.InvalidArgument($"Secret '{keyName}' version {entry.Metadata.Version.ToString(CultureInfo.InvariantCulture)} is empty and cannot derive key material."));
+      }
+
       DeriveKeyBytes(entry.Lease.AsSpan(), keyName, entry.Metadata.Version, destination[..AeadCipher.KeySizeBytes]);
 
       return new(new KeyVersionInfo(
@@ -222,6 +228,12 @@ public sealed class VaultSecretKeyRing : IKeyRing
       }
 
       using var entry = readResult.Success!;
+
+      if (entry.Lease.Length == 0)
+      {
+         return new(SecretError.InvalidArgument($"Secret '{nameString}' version {entry.Metadata.Version.ToString(CultureInfo.InvariantCulture)} is empty and cannot derive key material."));
+      }
+
       DeriveKeyBytes(entry.Lease.AsSpan(), nameString, entry.Metadata.Version, destination[..AeadCipher.KeySizeBytes]);
 
       var primaryMeta = _vault.GetMetadataAsync(nameString).GetAwaiter().GetResult();

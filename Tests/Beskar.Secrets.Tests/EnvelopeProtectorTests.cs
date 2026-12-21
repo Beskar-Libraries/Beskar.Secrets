@@ -1,92 +1,202 @@
+using System.Buffers;
+using System.Security.Cryptography;
+using System.Text;
 using Beskar.Secrets.Contracts.Enums;
 using Beskar.Secrets.Crypto;
 using Beskar.Secrets.Keys;
 using Beskar.Secrets.Tests.Support;
+using TUnit.Assertions;
+using TUnit.Assertions.Extensions;
+using TUnit.Core;
 
 namespace Beskar.Secrets.Tests;
 
 public sealed class EnvelopeProtectorTests
 {
    [Test]
-   public async Task EncryptDecryptRewrapAndTamperDetectionWorkAcrossAesAndChaCha()
+   [MatrixDataSource]
+   public async Task EncryptDecryptRoundtripsAcrossAlgorithmsSizesAndAad(
+      [Matrix(CipherAlgorithm.Aes256Gcm, CipherAlgorithm.ChaCha20Poly1305)] CipherAlgorithm algorithm,
+      [Matrix(0, 1, 15, 16, 32, 255, 4096)] int payloadLength,
+      [Matrix("", "tenant:42", "long-associated-data-payload-exceeding-stackalloc-threshold-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789")] string aadText)
    {
-      var clock = new FakeTimeProvider(new DateTimeOffset(2026, 7, 1, 12, 0, 0, TimeSpan.Zero));
-      using var keyRing = new InMemoryKeyRing(clock);
-      keyRing.CreateKey("pii-key", CipherAlgorithm.Aes256Gcm);
+      using var ring = new InMemoryKeyRing();
+      await Assert.That(ring.CreateKey("orders", algorithm).IsSuccess).IsTrue();
 
-      var protector = new EnvelopeProtector(keyRing, clock);
-      var aad = "tenant:acme|row:42"u8.ToArray();
-      var plaintext = "DE89-3704-0044-0532-0130-00"u8.ToArray();
+      var protector = new EnvelopeProtector(ring);
+      var plaintext = new byte[payloadLength];
+      RandomNumberGenerator.Fill(plaintext);
+      var aad = Encoding.UTF8.GetBytes(aadText);
 
-      var encV1 = protector.EncryptToArray("pii-key", plaintext, aad);
-      await Assert.That(encV1.IsSuccess).IsTrue();
+      var encResult = protector.EncryptToArray("orders", plaintext, aad);
+      await Assert.That(encResult.IsSuccess).IsTrue();
+      var envelope = encResult.Success!;
 
-      var envelopeV1 = encV1.Success!;
-      await Assert.That(protector.NeedsRewrap(envelopeV1)).IsFalse();
+      await Assert.That(envelope.Length).IsEqualTo(EnvelopeProtector.GetEnvelopeLength("orders", payloadLength));
 
-      using (var decV1 = protector.DecryptToLease(envelopeV1, aad).Success!)
-      {
-         await Assert.That(decV1.FixedTimeEquals(plaintext)).IsTrue();
-      }
+      var header = EnvelopeProtector.InspectHeader(envelope);
+      await Assert.That(header.IsSuccess).IsTrue();
+      await Assert.That(header.Success.FormatVersion).IsEqualTo((byte)2);
+      await Assert.That(header.Success.KekAlgorithm).IsEqualTo(algorithm);
+      await Assert.That(header.Success.PayloadAlgorithm).IsEqualTo(algorithm);
+      await Assert.That(header.Success.KeyName).IsEqualTo("orders");
+      await Assert.That(header.Success.KeyVersion).IsEqualTo(1u);
+      await Assert.That(header.Success.CiphertextLength).IsEqualTo(payloadLength);
+      await Assert.That(protector.NeedsRewrap(envelope)).IsFalse();
 
-      var wrongAad = protector.DecryptToLease(envelopeV1, "tenant:wrong|row:42"u8);
-      await Assert.That(wrongAad.Failed).IsTrue();
-      await Assert.That(wrongAad.Error.Code).IsEqualTo(SecretErrorCode.AuthenticationFailed);
+      using var lease = protector.DecryptToLease(envelope, aad).Success!;
+      await Assert.That(lease.AsSpan().SequenceEqual(plaintext)).IsTrue();
 
-      var tampered = envelopeV1.ToArray();
-      tampered[^1] ^= 0xFF;
-      var tamperedDec = protector.DecryptToLease(tampered, aad);
-      await Assert.That(tamperedDec.Failed).IsTrue();
-      await Assert.That(tamperedDec.Error.Code).IsEqualTo(SecretErrorCode.AuthenticationFailed);
+      var writer = new ArrayBufferWriter<byte>();
+      var writerResult = protector.Encrypt("orders", plaintext, writer, aad);
+      await Assert.That(writerResult.IsSuccess).IsTrue();
 
-      var rotated = keyRing.RotateKey("pii-key", CipherAlgorithm.ChaCha20Poly1305);
-      await Assert.That(rotated.IsSuccess).IsTrue();
-      await Assert.That(rotated.Success.Version).IsEqualTo(2u);
-      await Assert.That(protector.NeedsRewrap(envelopeV1)).IsTrue();
-
-      var rewrapped = protector.RewrapToArray(envelopeV1);
-      await Assert.That(rewrapped.IsSuccess).IsTrue();
-
-      var envelopeV2 = rewrapped.Success!;
-      await Assert.That(protector.NeedsRewrap(envelopeV2)).IsFalse();
-
-      using (var decV2 = protector.DecryptToLease(envelopeV2, aad).Success!)
-      {
-         await Assert.That(decV2.FixedTimeEquals(plaintext)).IsTrue();
-      }
-
-      var revoked = keyRing.RevokeKey("pii-key", 1);
-      await Assert.That(revoked.IsSuccess).IsTrue();
-
-      var decRevoked = protector.DecryptToLease(envelopeV1, aad);
-      await Assert.That(decRevoked.Failed).IsTrue();
-      await Assert.That(decRevoked.Error.Code).IsEqualTo(SecretErrorCode.KeyRevoked);
+      var spanOutput = new byte[payloadLength];
+      var decSpan = protector.Decrypt(writer.WrittenSpan, spanOutput, aad);
+      await Assert.That(decSpan.IsSuccess).IsTrue();
+      await Assert.That(decSpan.Success).IsEqualTo(payloadLength);
+      await Assert.That(spanOutput.SequenceEqual(plaintext)).IsTrue();
    }
 
    [Test]
-   public async Task SpanEncryptAndDecryptProduceExactPlaintextWithBufferChecks()
+   [Arguments(0, SecretErrorCode.InvalidEnvelope)]
+   [Arguments(3, SecretErrorCode.InvalidEnvelope)]
+   [Arguments(4, SecretErrorCode.UnsupportedVersion)]
+   [Arguments(5, SecretErrorCode.UnsupportedAlgorithm)]
+   [Arguments(6, SecretErrorCode.UnsupportedAlgorithm)]
+   [Arguments(7, SecretErrorCode.InvalidEnvelope)]
+   [Arguments(8, SecretErrorCode.InvalidEnvelope)]
+   [Arguments(9, SecretErrorCode.KeyNotFound)]
+   [Arguments(15, SecretErrorCode.KeyNotFound)]
+   [Arguments(20, SecretErrorCode.AuthenticationFailed)]
+   [Arguments(38, SecretErrorCode.AuthenticationFailed)]
+   [Arguments(55, SecretErrorCode.AuthenticationFailed)]
+   [Arguments(82, SecretErrorCode.AuthenticationFailed)]
+   [Arguments(100, SecretErrorCode.AuthenticationFailed)]
+   [Arguments(115, SecretErrorCode.AuthenticationFailed)]
+   [Arguments(125, SecretErrorCode.InvalidEnvelope)]
+   [Arguments(133, SecretErrorCode.AuthenticationFailed)]
+   [Arguments(150, SecretErrorCode.AuthenticationFailed)]
+   public async Task SingleByteTamperAtEveryEnvelopeWireOffsetFailsClosed(int byteOffset, SecretErrorCode expectedError)
    {
-      using var keyRing = new InMemoryKeyRing();
-      keyRing.CreateKey("span-key", CipherAlgorithm.ChaCha20Poly1305);
+      using var ring = new InMemoryKeyRing();
+      ring.CreateKey("orders", CipherAlgorithm.Aes256Gcm);
 
-      var protector = new EnvelopeProtector(keyRing);
-      var plaintext = "zero-alloc-span-payload"u8.ToArray();
-      var required = EnvelopeProtector.GetEnvelopeLength("span-key", plaintext.Length);
+      var protector = new EnvelopeProtector(ring);
+      var aad = "order:99"u8.ToArray();
+      var plaintext = new byte[32];
+      RandomNumberGenerator.Fill(plaintext);
 
-      var tooSmall = new byte[8];
-      var smallRes = protector.Encrypt("span-key", plaintext, tooSmall);
-      await Assert.That(smallRes.Failed).IsTrue();
-      await Assert.That(smallRes.Error.Code).IsEqualTo(SecretErrorCode.BufferTooSmall);
+      var envelope = protector.EncryptToArray("orders", plaintext, aad).Success!;
+      var tampered = envelope.ToArray();
+      tampered[byteOffset] ^= 0xFF;
 
-      var envBuf = new byte[required];
-      var enc = protector.Encrypt("span-key", plaintext, envBuf);
-      await Assert.That(enc.IsSuccess).IsTrue();
-      await Assert.That(enc.Success).IsEqualTo(required);
+      var dec = protector.DecryptToLease(tampered, aad);
+      await Assert.That(dec.Failed).IsTrue();
+      await Assert.That(dec.Error.Code).IsEqualTo(expectedError);
+   }
 
-      var outBuf = new byte[plaintext.Length];
-      var dec = protector.Decrypt(envBuf, outBuf);
-      await Assert.That(dec.IsSuccess).IsTrue();
-      await Assert.That(dec.Success).IsEqualTo(plaintext.Length);
-      await Assert.That(outBuf.SequenceEqual(plaintext)).IsTrue();
+   [Test]
+   [Arguments(0)]
+   [Arguments(4)]
+   [Arguments(8)]
+   [Arguments(50)]
+   [Arguments(120)]
+   [Arguments(140)]
+   public async Task TruncatedAndExtendedEnvelopesFailClosed(int truncatedLength)
+   {
+      using var ring = new InMemoryKeyRing();
+      ring.CreateKey("orders", CipherAlgorithm.Aes256Gcm);
+
+      var protector = new EnvelopeProtector(ring);
+      var envelope = protector.EncryptToArray("orders", new byte[32]).Success!;
+
+      var truncated = envelope[..truncatedLength];
+      await Assert.That(protector.DecryptToLease(truncated).Error.Code).IsEqualTo(SecretErrorCode.InvalidEnvelope);
+      await Assert.That(EnvelopeProtector.InspectHeader(truncated).Error.Code).IsEqualTo(SecretErrorCode.InvalidEnvelope);
+      await Assert.That(protector.NeedsRewrap(truncated)).IsFalse();
+
+      var extended = new byte[envelope.Length + 1];
+      envelope.CopyTo(extended, 0);
+      extended[^1] = 0x42;
+
+      await Assert.That(protector.DecryptToLease(extended).Error.Code).IsEqualTo(SecretErrorCode.InvalidEnvelope);
+      await Assert.That(protector.RewrapToArray(extended).Error.Code).IsEqualTo(SecretErrorCode.InvalidEnvelope);
+   }
+
+   [Test]
+   public async Task CrossAlgorithmMultiGenerationRewrapPreservesPlaintextAndSurvivesOldKeyRevocation()
+   {
+      var clock = new FakeTimeProvider(new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero));
+      var audit = new RecordingAuditSink();
+      using var ring = new InMemoryKeyRing(clock, audit);
+      var protector = new EnvelopeProtector(ring, clock, audit);
+
+      ring.CreateKey("billing", CipherAlgorithm.Aes256Gcm);
+      var plaintext = Encoding.UTF8.GetBytes("cross-algorithm-rewrap-secret-document");
+      var aad = Encoding.UTF8.GetBytes("invoice:2026-06");
+
+      var envV1 = protector.EncryptToArray("billing", plaintext, aad).Success!;
+
+      ring.RotateKey("billing", CipherAlgorithm.ChaCha20Poly1305);
+      await Assert.That(protector.NeedsRewrap(envV1)).IsTrue();
+
+      var envV2 = protector.RewrapToArray(envV1).Success!;
+      var headerV2 = EnvelopeProtector.InspectHeader(envV2).Success;
+      await Assert.That(headerV2.KeyVersion).IsEqualTo(2u);
+      await Assert.That(headerV2.KekAlgorithm).IsEqualTo(CipherAlgorithm.ChaCha20Poly1305);
+      await Assert.That(headerV2.PayloadAlgorithm).IsEqualTo(CipherAlgorithm.Aes256Gcm);
+      await Assert.That(protector.NeedsRewrap(envV2)).IsFalse();
+
+      ring.RotateKey("billing", CipherAlgorithm.Aes256Gcm);
+      var envV3 = protector.RewrapToArray(envV2).Success!;
+      var headerV3 = EnvelopeProtector.InspectHeader(envV3).Success;
+      await Assert.That(headerV3.KeyVersion).IsEqualTo(3u);
+      await Assert.That(headerV3.KekAlgorithm).IsEqualTo(CipherAlgorithm.Aes256Gcm);
+      await Assert.That(headerV3.PayloadAlgorithm).IsEqualTo(CipherAlgorithm.Aes256Gcm);
+
+      await Assert.That(ring.RevokeKey("billing", 1).IsSuccess).IsTrue();
+      await Assert.That(ring.RevokeKey("billing", 2).IsSuccess).IsTrue();
+
+      await Assert.That(protector.DecryptToLease(envV1, aad).Error.Code).IsEqualTo(SecretErrorCode.KeyRevoked);
+      await Assert.That(protector.DecryptToLease(envV2, aad).Error.Code).IsEqualTo(SecretErrorCode.KeyRevoked);
+      await Assert.That(protector.RewrapToArray(envV1).Error.Code).IsEqualTo(SecretErrorCode.KeyRevoked);
+
+      using var decrypted = protector.DecryptToLease(envV3, aad).Success!;
+      await Assert.That(decrypted.ExposeUtf8String()).IsEqualTo("cross-algorithm-rewrap-secret-document");
+      await Assert.That(protector.DecryptToLease(envV3, "wrong-aad"u8).Error.Code).IsEqualTo(SecretErrorCode.AuthenticationFailed);
+      var auditEvents = audit.Snapshot();
+      await Assert.That(auditEvents.Any(e => e.Action == SecretAuditAction.EnvelopeEncrypted && e.Succeeded)).IsTrue();
+      await Assert.That(auditEvents.Any(e => e.Action == SecretAuditAction.EnvelopeRewrapped && e.Succeeded)).IsTrue();
+      await Assert.That(auditEvents.Any(e => e.Action == SecretAuditAction.EnvelopeDecrypted && e.Succeeded)).IsTrue();
+      await Assert.That(auditEvents.Any(e => e.Action == SecretAuditAction.AccessDenied && !e.Succeeded)).IsTrue();
+   }
+
+   [Test]
+   public async Task EncryptDecryptAndRewrapValidateKeyPurposeExpiryBuffersAndArguments()
+   {
+      var clock = new FakeTimeProvider(new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero));
+      using var ring = new InMemoryKeyRing(clock);
+      var protector = new EnvelopeProtector(ring, clock);
+
+      ring.CreateKey("mac-only", CipherAlgorithm.Aes256Gcm, KeyPurpose.SymmetricSigning);
+      ring.CreateKey("short-lived", CipherAlgorithm.Aes256Gcm, KeyPurpose.EnvelopeEncryption, TimeSpan.FromMinutes(10));
+
+      await Assert.That(protector.Encrypt("", "x"u8, new byte[256]).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+      await Assert.That(protector.Encrypt("short-lived", "hello"u8, new byte[10]).Error.Code).IsEqualTo(SecretErrorCode.BufferTooSmall);
+      await Assert.That(protector.EncryptToArray("mac-only", "hello"u8).Error.Code).IsEqualTo(SecretErrorCode.InvalidPurpose);
+      await Assert.That(protector.EncryptToArray("missing", "hello"u8).Error.Code).IsEqualTo(SecretErrorCode.KeyNotFound);
+
+      var envelope = protector.EncryptToArray("short-lived", "secret-body"u8).Success!;
+      await Assert.That(protector.Decrypt(envelope, new byte[3]).Error.Code).IsEqualTo(SecretErrorCode.BufferTooSmall);
+      await Assert.That(protector.Rewrap(envelope, new byte[envelope.Length - 1]).Error.Code).IsEqualTo(SecretErrorCode.BufferTooSmall);
+
+      clock.Advance(TimeSpan.FromMinutes(11));
+
+      await Assert.That(protector.EncryptToArray("short-lived", "new"u8).Error.Code).IsEqualTo(SecretErrorCode.KeyExpired);
+      await Assert.That(protector.RewrapToArray(envelope).Error.Code).IsEqualTo(SecretErrorCode.KeyExpired);
+
+      using var historical = protector.DecryptToLease(envelope).Success!;
+      await Assert.That(historical.ExposeUtf8String()).IsEqualTo("secret-body");
    }
 }

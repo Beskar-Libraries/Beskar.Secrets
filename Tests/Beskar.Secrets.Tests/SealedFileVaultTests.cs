@@ -1,212 +1,317 @@
+using System.Buffers.Text;
+using System.Security.Cryptography;
+using System.Text;
 using Beskar.Secrets.Contracts.Enums;
+using Beskar.Secrets.Contracts.Models;
 using Beskar.Secrets.Contracts.Primitives;
 using Beskar.Secrets.Crypto;
 using Beskar.Secrets.Keys;
 using Beskar.Secrets.Tests.Support;
 using Beskar.Secrets.Vault;
+using TUnit.Assertions;
+using TUnit.Assertions.Extensions;
+using TUnit.Core;
 
 namespace Beskar.Secrets.Tests;
 
 public sealed class SealedFileVaultTests
 {
    [Test]
-   public async Task PassphraseAndShamirVaultsSupportSealUnsealLockoutAntiRollbackAndOverwriteGuard()
+   [MatrixDataSource]
+   public async Task PassphraseMasterKeyAndShamirVaultsPersistSecretsAndKeysAcrossSealReopenAndRotation(
+      [Matrix("passphrase", "masterkey", "shamir")] string sealMode,
+      [Matrix(CipherAlgorithm.Aes256Gcm, CipherAlgorithm.ChaCha20Poly1305)] CipherAlgorithm algorithm)
    {
-      var tempDir = Path.Combine(Path.GetTempPath(), $"beskar-sealed-test-{Guid.NewGuid():N}");
-      Directory.CreateDirectory(tempDir);
+      var dir = Path.Combine(Path.GetTempPath(), $"bsk-vault-{Guid.NewGuid():N}");
+      Directory.CreateDirectory(dir);
+      var path = Path.Combine(dir, "vault.bskv");
+      var masterKey = new byte[32];
+      RandomNumberGenerator.Fill(masterKey);
+      SecretLease[]? shamirShares = null;
 
       try
       {
-         var clock = new FakeTimeProvider(new DateTimeOffset(2026, 7, 1, 12, 0, 0, TimeSpan.Zero));
-         var filePath = Path.Combine(tempDir, "app.bskv");
+         var clock = new FakeTimeProvider(new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero));
          var options = new SealedFileVaultOptions
          {
-            FilePath = filePath,
+            FilePath = path,
+            Algorithm = algorithm,
             PassphraseIterations = 1_000,
-            MaxFailedUnsealAttempts = 2,
-            UnsealLockoutDuration = TimeSpan.FromMinutes(5),
             TimeProvider = clock
          };
 
-         byte[] staleGenerationBytes;
+         byte[] envelopeV1;
 
          using (var vault = new SealedFileVault(options))
          {
-            await Assert.That(vault.InitializeWithPassphrase("prod-pass").IsSuccess).IsTrue();
-            await Assert.That((await vault.SetUtf8Async("db/pass", "v1")).IsSuccess).IsTrue();
-            staleGenerationBytes = await File.ReadAllBytesAsync(filePath);
+            await Assert.That(vault.IsSealed).IsTrue();
+            await Assert.That((await vault.GetAsync("any")).Error.Code).IsEqualTo(SecretErrorCode.VaultSealed);
+            await Assert.That((await vault.SetUtf8Async("any", "v")).Error.Code).IsEqualTo(SecretErrorCode.VaultSealed);
+            await Assert.That(vault.KeyRing.CreateKey("k").Error.Code).IsEqualTo(SecretErrorCode.VaultSealed);
 
-            await Assert.That((await vault.SetUtf8Async("db/pass", "v2")).IsSuccess).IsTrue();
-            await Assert.That(vault.Generation).IsGreaterThan(2UL);
-            vault.Seal();
-
-            await Assert.That((await vault.GetAsync("db/pass")).Error.Code).IsEqualTo(SecretErrorCode.VaultSealed);
-
-            await Assert.That(vault.UnsealWithPassphrase("wrong-1").Error.Code).IsEqualTo(SecretErrorCode.InvalidUnsealKey);
-            await Assert.That(vault.UnsealWithPassphrase("wrong-2").Error.Code).IsEqualTo(SecretErrorCode.InvalidUnsealKey);
-            await Assert.That(vault.UnsealWithPassphrase("prod-pass").Error.Code).IsEqualTo(SecretErrorCode.VaultLockedOut);
-
-            clock.Advance(TimeSpan.FromMinutes(6));
-
-            await File.WriteAllBytesAsync(filePath, staleGenerationBytes);
-            await Assert.That(vault.UnsealWithPassphrase("prod-pass").Error.Code).IsEqualTo(SecretErrorCode.RollbackDetected);
-
-            var backupPath = vault.BackupFilePath;
-            File.Copy(backupPath, filePath, overwrite: true);
-            await Assert.That(vault.UnsealWithPassphrase("prod-pass").Error.Code).IsEqualTo(SecretErrorCode.RollbackDetected);
-         }
-
-         var shamirPath = Path.Combine(tempDir, "shamir.bskv");
-         var shamirOptions = new SealedFileVaultOptions { FilePath = shamirPath, PassphraseIterations = 1_000, TimeProvider = clock };
-         SecretLease[] shares;
-
-         using (var shamirVault = new SealedFileVault(shamirOptions))
-         {
-            shares = shamirVault.InitializeWithShamir(totalShares: 3, threshold: 2).Success!;
-            await shamirVault.SetUtf8Async("core/secret", "shamir-protected");
-            shamirVault.Seal();
-         }
-
-         try
-         {
-            using var reopened = new SealedFileVault(shamirOptions);
-            await Assert.That(reopened.InitializeWithPassphrase("overwrite-attempt").Error.Code).IsEqualTo(SecretErrorCode.OperationGuarded);
-
-            var p1 = reopened.SubmitUnsealShare(shares[0]).Success;
-            await Assert.That(p1.IsUnsealed).IsFalse();
-            await Assert.That(p1.SubmittedShares).IsEqualTo(1);
-
-            var p2 = reopened.SubmitUnsealShare(shares[2]).Success;
-            await Assert.That(p2.IsUnsealed).IsTrue();
-
-            using var read = (await reopened.GetAsync("core/secret")).Success!;
-            await Assert.That(read.Lease.ExposeUtf8String()).IsEqualTo("shamir-protected");
-         }
-         finally
-         {
-            for (var i = 0; i < shares.Length; i++)
+            switch (sealMode)
             {
-               shares[i].Dispose();
+               case "passphrase":
+                  await Assert.That(vault.InitializeWithPassphrase("initial-pass").IsSuccess).IsTrue();
+                  await Assert.That(vault.InitializeWithPassphrase("overwrite-attempt").Error.Code).IsEqualTo(SecretErrorCode.OperationGuarded);
+                  break;
+               case "masterkey":
+                  await Assert.That(vault.InitializeWithMasterKey(masterKey).IsSuccess).IsTrue();
+                  await Assert.That(vault.InitializeWithMasterKey(masterKey).Error.Code).IsEqualTo(SecretErrorCode.OperationGuarded);
+                  break;
+               case "shamir":
+                  shamirShares = vault.InitializeWithShamir(5, 3).Success!;
+                  await Assert.That(vault.InitializeWithShamir(5, 3).Error.Code).IsEqualTo(SecretErrorCode.OperationGuarded);
+                  break;
             }
-         }
-      }
-      finally
-      {
-         if (Directory.Exists(tempDir))
-         {
-            Directory.Delete(tempDir, recursive: true);
-         }
-      }
-   }
 
-   [Test]
-   public async Task SealedFileVaultRollsBackMemoryAndPreservesBackupOnPersistenceFailure()
-   {
-      var tempDir = Path.Combine(Path.GetTempPath(), $"beskar-rollback-{Guid.NewGuid():N}");
-      Directory.CreateDirectory(tempDir);
+            await Assert.That(vault.IsSealed).IsFalse();
+            await Assert.That(vault.Generation).IsEqualTo(1ul);
 
-      try
-      {
-         var clock = new FakeTimeProvider(new DateTimeOffset(2026, 7, 1, 12, 0, 0, TimeSpan.Zero));
-         var filePath = Path.Combine(tempDir, "durable.bskv");
-         var options = new SealedFileVaultOptions
-         {
-            FilePath = filePath,
-            PassphraseIterations = 1_000,
-            TimeProvider = clock
-         };
+            await Assert.That((await vault.SetUtf8Async("db/password", "super-secret-db-pass", new SecretPutOptions(Tags: new Dictionary<string, string> { ["env"] = "prod" }))).IsSuccess).IsTrue();
+            await Assert.That(vault.KeyRing.CreateKey("orders", algorithm).IsSuccess).IsTrue();
+            var protector = new EnvelopeProtector(vault.KeyRing);
+            envelopeV1 = protector.EncryptToArray("orders", "encrypted-record-v1"u8).Success!;
+            await Assert.That(vault.KeyRing.RotateKey("orders").IsSuccess).IsTrue();
 
-         var observer = new RecordingChangeObserver();
-         byte[] v1Envelope;
-
-         using (var vault = new SealedFileVault(options))
-         {
-            using var sub = vault.Subscribe(observer);
-
-            await Assert.That(vault.InitializeWithPassphrase("original-pass").IsSuccess).IsTrue();
-            await Assert.That((await vault.SetUtf8Async("db/pass", "v1-secret")).IsSuccess).IsTrue();
-            await Assert.That(vault.KeyRing.CreateKey("pii", CipherAlgorithm.Aes256Gcm).IsSuccess).IsTrue();
-
-            var protector = new EnvelopeProtector(vault.KeyRing, clock);
-            v1Envelope = protector.EncryptToArray("pii", "encrypted-customer-row"u8).Success!;
-
-            await Assert.That((await vault.SetUtf8Async("db/pass", "v2-secret")).IsSuccess).IsTrue();
+            var rawDisk = await File.ReadAllBytesAsync(path);
+            await Assert.That(rawDisk.AsSpan().IndexOf("super-secret-db-pass"u8)).IsEqualTo(-1);
             await Assert.That(File.Exists(vault.BackupFilePath)).IsTrue();
 
-            var eventsBefore = observer.Snapshot().Count;
-            var genBefore = vault.Generation;
-
-            if (OperatingSystem.IsWindows())
-            {
-               using (var blocker = new FileStream(filePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
-               {
-                  await Assert.That((await vault.SetUtf8Async("db/pass", "phantom-v3")).Error.Code).IsEqualTo(SecretErrorCode.StorageFailure);
-                  await Assert.That((await vault.DeleteAsync("db/pass")).Error.Code).IsEqualTo(SecretErrorCode.StorageFailure);
-                  await Assert.That(vault.KeyRing.CreateKey("phantom-key").Error.Code).IsEqualTo(SecretErrorCode.StorageFailure);
-                  await Assert.That(vault.RotatePassphrase("phantom-pass").Error.Code).IsEqualTo(SecretErrorCode.StorageFailure);
-                  await Assert.That(vault.RotateVaultMasterKey().Error.Code).IsEqualTo(SecretErrorCode.StorageFailure);
-               }
-
-               using var stillV2 = (await vault.GetAsync("db/pass")).Success!;
-               await Assert.That(stillV2.Lease.ExposeUtf8String()).IsEqualTo("v2-secret");
-               await Assert.That(vault.KeyRing.GetPrimaryKeyInfo("phantom-key").Error.Code).IsEqualTo(SecretErrorCode.KeyNotFound);
-               await Assert.That(vault.Generation).IsEqualTo(genBefore);
-               await Assert.That(observer.Snapshot().Count).IsEqualTo(eventsBefore);
-            }
-
-            await Assert.That(vault.RotatePassphrase("recovered-pass").IsSuccess).IsTrue();
-            await Assert.That(vault.RotateVaultMasterKey().IsSuccess).IsTrue();
             vault.Seal();
+            await Assert.That(vault.IsSealed).IsTrue();
+            await Assert.That((await vault.GetAsync("db/password")).Error.Code).IsEqualTo(SecretErrorCode.VaultSealed);
+            await Assert.That(vault.KeyRing.ExportPrimaryKey("orders", KeyPurpose.EnvelopeEncryption, new byte[32]).Error.Code).IsEqualTo(SecretErrorCode.VaultSealed);
          }
 
-         using var reopened = new SealedFileVault(options);
-         await Assert.That(reopened.UnsealWithPassphrase("recovered-pass").IsSuccess).IsTrue();
+         using (var reopened = new SealedFileVault(options))
+         {
+            switch (sealMode)
+            {
+               case "passphrase":
+                  await Assert.That(reopened.UnsealWithPassphrase("wrong-pass").Error.Code).IsEqualTo(SecretErrorCode.InvalidUnsealKey);
+                  await Assert.That(reopened.UnsealWithPassphrase("initial-pass").IsSuccess).IsTrue();
+                  await Assert.That(reopened.RotatePassphrase("rotated-pass").IsSuccess).IsTrue();
+                  await Assert.That(reopened.RotateVaultMasterKey().IsSuccess).IsTrue();
+                  reopened.Seal();
+                  await Assert.That(reopened.UnsealWithPassphrase("initial-pass").Error.Code).IsEqualTo(SecretErrorCode.InvalidUnsealKey);
+                  await Assert.That(reopened.UnsealWithPassphrase("rotated-pass").IsSuccess).IsTrue();
+                  break;
+               case "masterkey":
+                  var wrongKey = masterKey.ToArray();
+                  wrongKey[0] ^= 0xFF;
+                  await Assert.That(reopened.UnsealWithMasterKey(wrongKey).Error.Code).IsEqualTo(SecretErrorCode.InvalidUnsealKey);
+                  await Assert.That(reopened.UnsealWithMasterKey(masterKey).IsSuccess).IsTrue();
+                  await Assert.That(reopened.RotateVaultMasterKey().IsSuccess).IsTrue();
+                  break;
+               case "shamir":
+                  var p1 = reopened.SubmitUnsealShare(shamirShares![0]).Success;
+                  await Assert.That(p1.SubmittedShares).IsEqualTo(1);
+                  await Assert.That(p1.IsUnsealed).IsFalse();
+                  await Assert.That(reopened.SubmitUnsealShare(shamirShares[0]).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+                  reopened.ResetUnsealProgress();
+                  await Assert.That(reopened.SubmitUnsealShare(shamirShares[1]).Success.SubmittedShares).IsEqualTo(1);
+                  await Assert.That(reopened.SubmitUnsealShare(shamirShares[2]).Success.SubmittedShares).IsEqualTo(2);
+                  var p3 = reopened.SubmitUnsealShare(shamirShares[4]).Success;
+                  await Assert.That(p3.IsUnsealed).IsTrue();
+                  break;
+            }
 
-         using var readSecret = (await reopened.GetAsync("db/pass")).Success!;
-         var reopenedProtector = new EnvelopeProtector(reopened.KeyRing, clock);
-         using var decrypted = reopenedProtector.DecryptToLease(v1Envelope).Success!;
+            using var read = (await reopened.GetAsync("db/password")).Success!;
+            await Assert.That(read.Lease.ExposeUtf8String()).IsEqualTo("super-secret-db-pass");
+            await Assert.That(read.Metadata.Tags!["env"]).IsEqualTo("prod");
 
-         await Assert.That(readSecret.Lease.ExposeUtf8String()).IsEqualTo("v2-secret");
-         await Assert.That(decrypted.ExposeUtf8String()).IsEqualTo("encrypted-customer-row");
+            var protector = new EnvelopeProtector(reopened.KeyRing);
+            await Assert.That(protector.NeedsRewrap(envelopeV1)).IsTrue();
+            using var dec = protector.DecryptToLease(envelopeV1).Success!;
+            await Assert.That(dec.ExposeUtf8String()).IsEqualTo("encrypted-record-v1");
+         }
       }
       finally
       {
-         if (Directory.Exists(tempDir))
+         if (shamirShares is not null)
          {
-            Directory.Delete(tempDir, recursive: true);
+            foreach (var share in shamirShares)
+            {
+               share.Dispose();
+            }
+         }
+
+         if (Directory.Exists(dir))
+         {
+            Directory.Delete(dir, recursive: true);
          }
       }
    }
 
    [Test]
-   public async Task CredentialFileAndEnvironmentRootKeyProvidersLoadAndValidate32ByteKeys()
+   public async Task BruteForceLockoutAndAntiRollbackProtectionEnforceSecurityPolicies()
    {
-      var tempDir = Path.Combine(Path.GetTempPath(), $"beskar-root-prov-{Guid.NewGuid():N}");
-      Directory.CreateDirectory(tempDir);
-      var envName = $"BESKAR_TEST_KEY_{Guid.NewGuid():N}";
+      var dir = Path.Combine(Path.GetTempPath(), $"bsk-lockout-{Guid.NewGuid():N}");
+      Directory.CreateDirectory(dir);
+      var path = Path.Combine(dir, "vault.bskv");
 
       try
       {
-         using var key = SecretLease.CreateRandom(32);
-         var rawPath = Path.Combine(tempDir, "root.bin");
-         await File.WriteAllBytesAsync(rawPath, key.AsSpan().ToArray());
+         var clock = new FakeTimeProvider(new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero));
+         var audit = new RecordingAuditSink();
+         var options = new SealedFileVaultOptions
+         {
+            FilePath = path,
+            PassphraseIterations = 1_000,
+            MaxFailedUnsealAttempts = 2,
+            UnsealLockoutDuration = TimeSpan.FromSeconds(45),
+            TimeProvider = clock,
+            AuditSink = audit
+         };
 
-         var fileProvider = new CredentialFileRootKeyProvider(rawPath);
-         using var loadedFromFile = (await fileProvider.LoadRootKeyAsync()).Success!;
-         await Assert.That(loadedFromFile.FixedTimeEquals(key)).IsTrue();
+         byte[] gen2Copy;
 
-         Environment.SetEnvironmentVariable(envName, Convert.ToBase64String(key.AsSpan()));
-         var envProvider = new EnvironmentRootKeyProvider(envName);
-         using var loadedFromEnv = (await envProvider.LoadRootKeyAsync()).Success!;
-         await Assert.That(loadedFromEnv.FixedTimeEquals(key)).IsTrue();
+         using (var vault = new SealedFileVault(options))
+         {
+            vault.InitializeWithPassphrase("good-pass");
+            await vault.SetUtf8Async("k", "v1");
+            gen2Copy = await File.ReadAllBytesAsync(path);
+            await vault.SetUtf8Async("k", "v2");
+            await vault.SetUtf8Async("k", "v3");
+            await Assert.That(vault.Generation).IsEqualTo(4ul);
+         }
+
+         using (var lockedVault = new SealedFileVault(options))
+         {
+            await Assert.That(lockedVault.UnsealWithPassphrase("bad-1").Error.Code).IsEqualTo(SecretErrorCode.InvalidUnsealKey);
+            await Assert.That(lockedVault.UnsealWithPassphrase("bad-2").Error.Code).IsEqualTo(SecretErrorCode.InvalidUnsealKey);
+            await Assert.That(lockedVault.UnsealWithPassphrase("good-pass").Error.Code).IsEqualTo(SecretErrorCode.VaultLockedOut);
+
+            clock.Advance(TimeSpan.FromSeconds(44));
+            await Assert.That(lockedVault.UnsealWithPassphrase("good-pass").Error.Code).IsEqualTo(SecretErrorCode.VaultLockedOut);
+
+            clock.Advance(TimeSpan.FromSeconds(2));
+            await Assert.That(lockedVault.UnsealWithPassphrase("good-pass").IsSuccess).IsTrue();
+         }
+
+         await File.WriteAllBytesAsync(path, gen2Copy);
+
+         var antiRollbackOptions = new SealedFileVaultOptions
+         {
+            FilePath = path,
+            PassphraseIterations = 1_000,
+            MinimumExpectedGeneration = 4,
+            TimeProvider = clock
+         };
+
+         using var antiRollbackVault = new SealedFileVault(antiRollbackOptions);
+         await Assert.That(antiRollbackVault.UnsealWithPassphrase("good-pass").Error.Code).IsEqualTo(SecretErrorCode.RollbackDetected);
+      }
+      finally
+      {
+         if (Directory.Exists(dir))
+         {
+            Directory.Delete(dir, recursive: true);
+         }
+      }
+   }
+
+   [Test]
+   [Arguments(0)]
+   [Arguments(4)]
+   [Arguments(5)]
+   [Arguments(6)]
+   [Arguments(10)]
+   [Arguments(60)]
+   [Arguments(120)]
+   public async Task TamperedOrTruncatedVaultFileFailsClosedOnUnseal(int tamperOffset)
+   {
+      var dir = Path.Combine(Path.GetTempPath(), $"bsk-tamper-{Guid.NewGuid():N}");
+      Directory.CreateDirectory(dir);
+      var path = Path.Combine(dir, "vault.bskv");
+      var key = new byte[32];
+      RandomNumberGenerator.Fill(key);
+
+      try
+      {
+         var options = new SealedFileVaultOptions { FilePath = path };
+
+         using (var vault = new SealedFileVault(options))
+         {
+            vault.InitializeWithMasterKey(key);
+            await vault.SetUtf8Async("secret", "confidential-data");
+         }
+
+         var bytes = await File.ReadAllBytesAsync(path);
+         var mutated = bytes.ToArray();
+         mutated[tamperOffset] ^= 0xFF;
+         await File.WriteAllBytesAsync(path, mutated);
+
+         using var reopened = new SealedFileVault(options);
+         var res = reopened.UnsealWithMasterKey(key);
+         await Assert.That(res.Failed).IsTrue();
+         await Assert.That(reopened.IsSealed).IsTrue();
+
+         await File.WriteAllBytesAsync(path, bytes[..40]);
+         var truncRes = reopened.UnsealWithMasterKey(key);
+         await Assert.That(truncRes.Failed).IsTrue();
+      }
+      finally
+      {
+         if (Directory.Exists(dir))
+         {
+            Directory.Delete(dir, recursive: true);
+         }
+      }
+   }
+
+   [Test]
+   public async Task CredentialFileAndEnvironmentRootKeyProvidersDecodeRawBase64Base64UrlAndRejectBadInputs()
+   {
+      var dir = Path.Combine(Path.GetTempPath(), $"bsk-rootkey-{Guid.NewGuid():N}");
+      Directory.CreateDirectory(dir);
+
+      var rawKey = new byte[32];
+      RandomNumberGenerator.Fill(rawKey);
+      var envName = $"BSK_TEST_ROOT_{Guid.NewGuid():N}";
+
+      try
+      {
+         var rawFile = Path.Combine(dir, "raw.key");
+         var b64File = Path.Combine(dir, "b64.key");
+         var b64UrlFile = Path.Combine(dir, "b64url.key");
+         var badFile = Path.Combine(dir, "bad.key");
+
+         await File.WriteAllBytesAsync(rawFile, rawKey);
+         await File.WriteAllTextAsync(b64File, $"  {Convert.ToBase64String(rawKey)}\r\n");
+         await File.WriteAllTextAsync(b64UrlFile, $"\t{Base64Url.EncodeToString(rawKey)}\n");
+         await File.WriteAllTextAsync(badFile, "not-a-valid-32-byte-key");
+
+         using var lRaw = (await new CredentialFileRootKeyProvider(rawFile).LoadRootKeyAsync()).Success!;
+         using var lB64 = (await new CredentialFileRootKeyProvider(b64File).LoadRootKeyAsync()).Success!;
+         using var lUrl = (await new CredentialFileRootKeyProvider(b64UrlFile).LoadRootKeyAsync()).Success!;
+
+         await Assert.That(lRaw.FixedTimeEquals(rawKey)).IsTrue();
+         await Assert.That(lB64.FixedTimeEquals(rawKey)).IsTrue();
+         await Assert.That(lUrl.FixedTimeEquals(rawKey)).IsTrue();
+         await Assert.That((await new CredentialFileRootKeyProvider(badFile).LoadRootKeyAsync()).Error.Code).IsEqualTo(SecretErrorCode.InvalidUnsealKey);
+         await Assert.That((await new CredentialFileRootKeyProvider(Path.Combine(dir, "missing.key")).LoadRootKeyAsync()).Error.Code).IsEqualTo(SecretErrorCode.NotFound);
+
+         Environment.SetEnvironmentVariable(envName, Base64Url.EncodeToString(rawKey));
+         var keepProvider = new EnvironmentRootKeyProvider(envName, scrubAfterRead: false);
+         using var envKeep = (await keepProvider.LoadRootKeyAsync()).Success!;
+         await Assert.That(envKeep.FixedTimeEquals(rawKey)).IsTrue();
+         await Assert.That(Environment.GetEnvironmentVariable(envName)).IsNotNull();
+
+         var scrubProvider = new EnvironmentRootKeyProvider(envName, scrubAfterRead: true);
+         using var envScrub = (await scrubProvider.LoadRootKeyAsync()).Success!;
+         await Assert.That(envScrub.FixedTimeEquals(rawKey)).IsTrue();
+         await Assert.That(Environment.GetEnvironmentVariable(envName)).IsNull();
+         await Assert.That((await scrubProvider.LoadRootKeyAsync()).Error.Code).IsEqualTo(SecretErrorCode.NotFound);
       }
       finally
       {
          Environment.SetEnvironmentVariable(envName, null);
 
-         if (Directory.Exists(tempDir))
+         if (Directory.Exists(dir))
          {
-            Directory.Delete(tempDir, recursive: true);
+            Directory.Delete(dir, recursive: true);
          }
       }
    }

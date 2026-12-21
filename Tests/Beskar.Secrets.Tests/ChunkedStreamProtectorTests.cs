@@ -1,64 +1,224 @@
+using System.Security.Cryptography;
+using System.Text;
 using Beskar.Secrets.Contracts.Enums;
 using Beskar.Secrets.Crypto;
 using Beskar.Secrets.Keys;
+using TUnit.Assertions;
+using TUnit.Assertions.Extensions;
+using TUnit.Core;
 
 namespace Beskar.Secrets.Tests;
 
 public sealed class ChunkedStreamProtectorTests
 {
    [Test]
-   public async Task MultiChunkStreamEncryptDecryptAndTamperRejectionWorkEndToEnd()
+   [MatrixDataSource]
+   public async Task StreamEncryptDecryptRoundtripsAcrossAlgorithmsChunkSizesAndLengths(
+      [Matrix(CipherAlgorithm.Aes256Gcm, CipherAlgorithm.ChaCha20Poly1305)] CipherAlgorithm algorithm,
+      [Matrix(1024, 4096)] int chunkSize,
+      [Matrix(0, 1, 512, 1023, 1024, 1025, 3500)] int payloadLength)
    {
-      using var keyRing = new InMemoryKeyRing();
-      keyRing.CreateKey("stream-key", CipherAlgorithm.Aes256Gcm);
+      using var ring = new InMemoryKeyRing();
+      ring.CreateKey("backup", algorithm);
 
-      var protector = new ChunkedStreamProtector(keyRing);
-      var original = new byte[5_000];
+      var protector = new ChunkedStreamProtector(ring);
+      var payload = new byte[payloadLength];
+      RandomNumberGenerator.Fill(payload);
+      var aad = Encoding.UTF8.GetBytes($"stream:{algorithm}:{payloadLength}");
 
-      for (var i = 0; i < original.Length; i++)
-      {
-         original[i] = (byte)(i * 31);
-      }
+      using var plainIn = new MemoryStream(payload, writable: false);
+      using var encrypted = new MemoryStream();
+      var encResult = await protector.EncryptAsync("backup", plainIn, encrypted, aad, chunkSize);
+      await Assert.That(encResult.IsSuccess).IsTrue();
 
-      var aad = "blob:backup-001"u8.ToArray();
-      await using var src = new MemoryStream(original);
-      await using var cipherStream = new MemoryStream();
+      encrypted.Position = 0;
+      using var plainOut = new MemoryStream();
+      var decResult = await protector.DecryptAsync(encrypted, plainOut, aad);
 
-      var encRes = await protector.EncryptAsync("stream-key", src, cipherStream, aad, chunkSize: 1_024);
-      await Assert.That(encRes.IsSuccess).IsTrue();
-
-      var cipherBytes = cipherStream.ToArray();
-
-      await using var decOut = new MemoryStream();
-      var decRes = await protector.DecryptAsync(new MemoryStream(cipherBytes), decOut, aad);
-      await Assert.That(decRes.IsSuccess).IsTrue();
-      await Assert.That(decOut.ToArray().SequenceEqual(original)).IsTrue();
-
-      var wrongAadRes = await protector.DecryptAsync(new MemoryStream(cipherBytes), new MemoryStream(), "wrong-aad"u8.ToArray());
-      await Assert.That(wrongAadRes.Failed).IsTrue();
-      await Assert.That(wrongAadRes.Error.Code).IsEqualTo(SecretErrorCode.AuthenticationFailed);
-
-      var truncated = cipherBytes[..^20];
-      var truncRes = await protector.DecryptAsync(new MemoryStream(truncated), new MemoryStream(), aad);
-      await Assert.That(truncRes.Failed).IsTrue();
+      await Assert.That(decResult.IsSuccess).IsTrue();
+      await Assert.That(plainOut.ToArray().SequenceEqual(payload)).IsTrue();
    }
 
    [Test]
-   public async Task EmptyStreamRoundtripsCleanly()
+   [Arguments(0)]
+   [Arguments(10)]
+   [Arguments(23)]
+   [Arguments(30)]
+   [Arguments(80)]
+   public async Task TruncatedStreamHeaderOrKeyBlockFailsClosed(int truncatedLength)
    {
-      using var keyRing = new InMemoryKeyRing();
-      keyRing.CreateKey("empty-stream-key", CipherAlgorithm.ChaCha20Poly1305);
+      using var ring = new InMemoryKeyRing();
+      ring.CreateKey("backup", CipherAlgorithm.Aes256Gcm);
 
-      var protector = new ChunkedStreamProtector(keyRing);
-      await using var encrypted = new MemoryStream();
-      await using var decrypted = new MemoryStream();
+      var protector = new ChunkedStreamProtector(ring);
+      using var encrypted = new MemoryStream();
+      await protector.EncryptAsync("backup", new MemoryStream(new byte[2500]), encrypted, chunkSize: 1024);
 
-      var enc = await protector.EncryptAsync("empty-stream-key", new MemoryStream([]), encrypted);
-      encrypted.Position = 0;
-      var dec = await protector.DecryptAsync(encrypted, decrypted);
+      var slice = encrypted.ToArray()[..truncatedLength];
+      using var output = new MemoryStream();
+      var result = await protector.DecryptAsync(new MemoryStream(slice), output);
 
-      await Assert.That(enc.IsSuccess).IsTrue();
-      await Assert.That(dec.IsSuccess).IsTrue();
-      await Assert.That(decrypted.Length).IsEqualTo(0L);
+      await Assert.That(result.Failed).IsTrue();
+      await Assert.That(result.Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+   }
+
+   [Test]
+   [Arguments(0, SecretErrorCode.InvalidEnvelope)]
+   [Arguments(4, SecretErrorCode.UnsupportedVersion)]
+   [Arguments(5, SecretErrorCode.UnsupportedAlgorithm)]
+   [Arguments(6, SecretErrorCode.CorruptedData)]
+   [Arguments(10, SecretErrorCode.AuthenticationFailed)]
+   [Arguments(34, SecretErrorCode.AuthenticationFailed)]
+   [Arguments(50, SecretErrorCode.AuthenticationFailed)]
+   [Arguments(85, SecretErrorCode.AuthenticationFailed)]
+   public async Task CorruptedStreamHeaderFieldsFailClosed(int byteOffset, SecretErrorCode expectedError)
+   {
+      using var ring = new InMemoryKeyRing();
+      ring.CreateKey("backup", CipherAlgorithm.Aes256Gcm);
+
+      var protector = new ChunkedStreamProtector(ring);
+      using var encrypted = new MemoryStream();
+      await protector.EncryptAsync("backup", new MemoryStream(new byte[2500]), encrypted, chunkSize: 1024);
+
+      var mutated = encrypted.ToArray();
+      mutated[byteOffset] ^= 0xFF;
+
+      using var output = new MemoryStream();
+      var result = await protector.DecryptAsync(new MemoryStream(mutated), output);
+
+      await Assert.That(result.Failed).IsTrue();
+      await Assert.That(result.Error.Code).IsEqualTo(expectedError);
+   }
+
+   [Test]
+   [Arguments("swapChunks")]
+   [Arguments("duplicateFirstChunk")]
+   [Arguments("dropFinalChunk")]
+   [Arguments("truncateMidChunk")]
+   [Arguments("appendTrailingByte")]
+   [Arguments("flipFinalityToInvalid")]
+   [Arguments("flipFirstChunkFinalityToFinal")]
+   [Arguments("flipChunkTag")]
+   [Arguments("flipChunkPayload")]
+   [Arguments("wrongAad")]
+   public async Task StreamProtectorDetectsAllChunkOrderingTruncationAndTamperAttacks(string attack)
+   {
+      using var ring = new InMemoryKeyRing();
+      ring.CreateKey("backup", CipherAlgorithm.ChaCha20Poly1305);
+
+      var protector = new ChunkedStreamProtector(ring);
+      var payload = new byte[2500];
+      RandomNumberGenerator.Fill(payload);
+      var aad = "stream-aad"u8.ToArray();
+
+      using var encrypted = new MemoryStream();
+      await protector.EncryptAsync("backup", new MemoryStream(payload), encrypted, aad, chunkSize: 1024);
+      var bytes = encrypted.ToArray();
+
+      var headerLen = 24 + "backup".Length + 4 + 12 + 32 + 16;
+      var chunk0Len = 21 + 1024;
+      var chunk1Len = 21 + 1024;
+      var chunk0Offset = headerLen;
+      var chunk1Offset = headerLen + chunk0Len;
+      var chunk2Offset = chunk1Offset + chunk1Len;
+
+      byte[] attacked;
+      var verifyAad = aad;
+      var expectedCode = SecretErrorCode.AuthenticationFailed;
+
+      switch (attack)
+      {
+         case "swapChunks":
+            attacked = bytes.ToArray();
+            Buffer.BlockCopy(bytes, chunk1Offset, attacked, chunk0Offset, chunk1Len);
+            Buffer.BlockCopy(bytes, chunk0Offset, attacked, chunk1Offset, chunk0Len);
+            break;
+         case "duplicateFirstChunk":
+            attacked = bytes.ToArray();
+            Buffer.BlockCopy(bytes, chunk0Offset, attacked, chunk1Offset, chunk0Len);
+            break;
+         case "dropFinalChunk":
+            attacked = bytes[..chunk2Offset];
+            break;
+         case "truncateMidChunk":
+            attacked = bytes[..(chunk1Offset + 50)];
+            break;
+         case "appendTrailingByte":
+            attacked = [.. bytes, 0x01];
+            break;
+         case "flipFinalityToInvalid":
+            attacked = bytes.ToArray();
+            attacked[chunk0Offset] = 2;
+            expectedCode = SecretErrorCode.CorruptedData;
+            break;
+         case "flipFirstChunkFinalityToFinal":
+            attacked = bytes.ToArray();
+            attacked[chunk0Offset] = 1;
+            break;
+         case "flipChunkTag":
+            attacked = bytes.ToArray();
+            attacked[chunk1Offset + 8] ^= 0x01;
+            break;
+         case "flipChunkPayload":
+            attacked = bytes.ToArray();
+            attacked[chunk1Offset + 30] ^= 0x40;
+            break;
+         case "wrongAad":
+            attacked = bytes;
+            verifyAad = "wrong-aad"u8.ToArray();
+            break;
+         default:
+            throw new InvalidOperationException();
+      }
+
+      using var output = new MemoryStream();
+      var result = await protector.DecryptAsync(new MemoryStream(attacked), output, verifyAad);
+
+      await Assert.That(result.Failed).IsTrue();
+      await Assert.That(result.Error.Code).IsEqualTo(expectedCode);
+   }
+
+   [Test]
+   [Arguments(0)]
+   [Arguments(512)]
+   [Arguments(1023)]
+   [Arguments(16 * 1024 * 1024 + 1)]
+   public async Task EncryptAsyncRejectsInvalidChunkSizes(int invalidChunkSize)
+   {
+      using var ring = new InMemoryKeyRing();
+      ring.CreateKey("backup");
+      var protector = new ChunkedStreamProtector(ring);
+
+      var result = await protector.EncryptAsync("backup", new MemoryStream([1, 2, 3]), new MemoryStream(), chunkSize: invalidChunkSize);
+      await Assert.That(result.Failed).IsTrue();
+      await Assert.That(result.Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+   }
+
+   [Test]
+   public async Task StreamProtectorSupportsKeyRotationAndRejectsRevokedKeysAndBadArguments()
+   {
+      using var ring = new InMemoryKeyRing();
+      ring.CreateKey("backup", CipherAlgorithm.Aes256Gcm);
+      var protector = new ChunkedStreamProtector(ring);
+
+      await Assert.That((await protector.EncryptAsync("", new MemoryStream(), new MemoryStream())).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+      await Assert.That((await protector.EncryptAsync("missing", new MemoryStream(), new MemoryStream())).Error.Code).IsEqualTo(SecretErrorCode.KeyNotFound);
+
+      var data = Encoding.UTF8.GetBytes("archived-backup-v1");
+      using var streamV1 = new MemoryStream();
+      await Assert.That((await protector.EncryptAsync("backup", new MemoryStream(data), streamV1, chunkSize: 1024)).IsSuccess).IsTrue();
+
+      ring.RotateKey("backup", CipherAlgorithm.ChaCha20Poly1305);
+
+      streamV1.Position = 0;
+      using var outV1 = new MemoryStream();
+      await Assert.That((await protector.DecryptAsync(streamV1, outV1)).IsSuccess).IsTrue();
+      await Assert.That(outV1.ToArray().SequenceEqual(data)).IsTrue();
+
+      ring.RevokeKey("backup", 1);
+
+      streamV1.Position = 0;
+      var afterRevoke = await protector.DecryptAsync(streamV1, new MemoryStream());
+      await Assert.That(afterRevoke.Error.Code).IsEqualTo(SecretErrorCode.KeyRevoked);
    }
 }

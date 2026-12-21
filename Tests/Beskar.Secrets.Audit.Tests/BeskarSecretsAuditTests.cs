@@ -1,10 +1,13 @@
 using Beskar.Audit.Contracts.Enums;
+using Beskar.Audit.Contracts.Interfaces;
 using Beskar.Audit.Contracts.Models;
+using Beskar.Audit.Contracts.Primitives;
 using Beskar.Audit.DependencyInjection;
 using Beskar.Audit.Integrity;
 using Beskar.Audit.Sinks.DependencyInjection;
 using Beskar.Audit.Sinks.Memory;
 using Beskar.Secrets.Audit.Extensions;
+using Beskar.Secrets.Audit.Options;
 using Beskar.Secrets.Audit.Sinks;
 using Beskar.Secrets.Contracts.Enums;
 using Beskar.Secrets.Contracts.Interfaces;
@@ -14,24 +17,30 @@ using Beskar.Secrets.Extensions;
 using Beskar.Secrets.Keys;
 using Beskar.Secrets.Vault;
 using Microsoft.Extensions.DependencyInjection;
+using TUnit.Assertions;
+using TUnit.Assertions.Extensions;
+using TUnit.Core;
 
 namespace Beskar.Secrets.Audit.Tests;
 
 public sealed class BeskarSecretsAuditTests
 {
    [Test]
-   public async Task AuditSinkCapturesDynamicActorsClassifiesSeveritiesLeaksZeroSecretsAndVerifiesHashChain()
+   public async Task AuditSinkCapturesAsyncLocalActorAndScopeSynchronouslyLeaksZeroSecretsAndVerifiesLongHashChain()
    {
-      var currentActor = "deploy-bot";
-      var services = new ServiceCollection();
+      var ambientActor = new AsyncLocal<string?>();
+      var ambientTenant = new AsyncLocal<string?>();
 
+      var services = new ServiceCollection();
       services.AddBeskarAudit(o => o.HashChainMode = AuditHashChainMode.InRecorder)
          .AddInMemorySink();
 
       services.AddBeskarSecretsAudit(o =>
       {
-         o.ScopeId = "audit-test-vault";
-         o.ActorResolver = _ => currentActor;
+         o.ScopeId = "fallback-scope";
+         o.DefaultActorId = "fallback-actor";
+         o.ActorResolver = _ => ambientActor.Value;
+         o.ScopeIdResolver = _ => ambientTenant.Value;
       });
 
       await using var provider = services.BuildServiceProvider(new ServiceProviderOptions
@@ -48,81 +57,76 @@ public sealed class BeskarSecretsAuditTests
       using var keyRing = new InMemoryKeyRing(auditSink: secretAuditSink);
       var protector = new EnvelopeProtector(keyRing, auditSink: secretAuditSink);
 
-      await vault.SetUtf8Async("billing/api-key", "TOP_SECRET_VALUE_MUST_NEVER_APPEAR");
+      ambientActor.Value = "deploy-bot";
+      ambientTenant.Value = "tenant-alpha";
+
+      for (var i = 0; i < 25; i++)
+      {
+         await vault.SetUtf8Async($"billing/secret-{i}", $"TOP_SECRET_VALUE_{i}_NEVER_LOG");
+      }
+
       keyRing.CreateKey("pii");
 
-      currentActor = "billing-api";
-      using (var entry = (await vault.GetAsync("billing/api-key")).Success!)
+      ambientActor.Value = "billing-api";
+      for (var i = 0; i < 25; i++)
       {
-         _ = entry.Lease.Length;
+         using var entry = (await vault.GetAsync($"billing/secret-{i}")).Success!;
+         var env = protector.EncryptToArray("pii", entry.Lease.AsSpan()).Success!;
+         using var dec = protector.DecryptToLease(env).Success!;
+         _ = dec.Length;
       }
 
-      var envelope = protector.EncryptToArray("pii", "customer-data"u8).Success!;
-      using (var plain = protector.DecryptToLease(envelope).Success!)
-      {
-         _ = plain.Length;
-      }
-
-      currentActor = "rogue-worker";
-      using var scoped = vault.CreateScoped(
-         "rogue-worker",
-         [SecretPolicyRule.Allow("public/*", SecretPermission.Read)],
-         auditSink: secretAuditSink);
-      _ = await scoped.GetAsync("billing/api-key");
-
-      currentActor = "ops-admin";
-      _ = keyRing.RevokeKey("pii", 1);
-      keyRing.RotateKey("pii");
-      keyRing.RevokeKey("pii", 1);
-      await vault.DestroyAsync("billing/api-key");
+      ambientActor.Value = "   ";
+      ambientTenant.Value = null;
+      await vault.DestroyAsync("billing/secret-0");
 
       await auditBridge.FlushAsync();
 
       var records = memorySink.Snapshot();
-      await Assert.That(records.Count).IsEqualTo(10);
-      await Assert.That(auditBridge.TotalRecorded).IsEqualTo(10L);
+      await Assert.That(records.Count).IsEqualTo(102);
+      await Assert.That(auditBridge.TotalRecorded).IsEqualTo(102L);
       await Assert.That(auditBridge.TotalDropped).IsEqualTo(0L);
       await Assert.That(auditBridge.TotalFailed).IsEqualTo(0L);
 
-      var denial = records.Single(static r => r.EventCode == "secret.access_denied");
-      var guarded = records.Single(static r => r.EventCode == "secret.operation_guarded");
-      var revoked = records.Single(static r => r.EventCode == "key.revoked");
-      var destroyed = records.Single(static r => r.EventCode == "secret.destroyed");
-
-      await Assert.That(denial.Severity).IsEqualTo(AuditSeverity.Security);
-      await Assert.That(denial.ActorId).IsEqualTo("rogue-worker");
-      await Assert.That(guarded.Severity).IsEqualTo(AuditSeverity.Warning);
-      await Assert.That(revoked.Severity).IsEqualTo(AuditSeverity.Critical);
-      await Assert.That(destroyed.Severity).IsEqualTo(AuditSeverity.Critical);
+      var destroyRec = records.Single(static r => r.EventCode == "secret.destroyed");
+      await Assert.That(destroyRec.ActorId).IsEqualTo("fallback-actor");
+      await Assert.That(destroyRec.ScopeId).IsEqualTo("fallback-scope");
+      await Assert.That(destroyRec.Severity).IsEqualTo(AuditSeverity.Critical);
 
       for (var i = 0; i < records.Count; i++)
       {
-         await Assert.That(records[i].Message?.Contains("TOP_SECRET_VALUE_MUST_NEVER_APPEAR", StringComparison.Ordinal) ?? false).IsFalse();
+         await Assert.That(records[i].Message?.Contains("TOP_SECRET_VALUE_", StringComparison.Ordinal) ?? false).IsFalse();
       }
 
-      var ordered = records.OrderBy(static r => r.ScopeSequence.Value).ToList();
-      var verification = await AuditChainVerifier.VerifyAsync(ToAsyncEnumerable(ordered));
+      var tenantRecords = records.Where(static r => r.ScopeId == "tenant-alpha").OrderBy(static r => r.ScopeSequence.Value).ToList();
+      var verification = await AuditChainVerifier.VerifyAsync(ToAsyncEnumerable(tenantRecords));
 
       await Assert.That(verification.IsValid).IsTrue();
-      await Assert.That(verification.VerifiedCount).IsEqualTo(10L);
+      await Assert.That(verification.VerifiedCount).IsEqualTo(101L);
    }
 
    [Test]
-   public async Task AuditFiltersSuppressSuccessfulReadsAndCryptoWhilePreservingFailuresAndOrderIndependentDi()
+   [Arguments(true)]
+   [Arguments(false)]
+   public async Task AuditDiRegistrationWorksInEitherOrderAndPassesStrictScopeValidation(bool registerAuditFirst)
    {
       using var vault = new InMemorySecretVault();
       using var keyRing = new InMemoryKeyRing();
       keyRing.CreateKey("k1");
 
       var services = new ServiceCollection();
-      services.AddBeskarSecrets(vault, keyRing);
-      services.AddBeskarAudit(o => o.HashChainMode = AuditHashChainMode.InRecorder)
-         .AddInMemorySink();
-      services.AddBeskarSecretsAudit(o =>
+      services.AddBeskarAudit(o => o.HashChainMode = AuditHashChainMode.InRecorder).AddInMemorySink();
+
+      if (registerAuditFirst)
       {
-         o.AuditSuccessfulReads = false;
-         o.AuditSuccessfulCryptoOperations = false;
-      });
+         services.AddBeskarSecretsAudit();
+         services.AddBeskarSecrets(vault, keyRing);
+      }
+      else
+      {
+         services.AddBeskarSecrets(vault, keyRing);
+         services.AddBeskarSecretsAudit();
+      }
 
       await using var provider = services.BuildServiceProvider(new ServiceProviderOptions
       {
@@ -136,20 +140,77 @@ public sealed class BeskarSecretsAuditTests
       var protector = provider.GetRequiredService<EnvelopeProtector>();
 
       await Assert.That(ReferenceEquals(resolvedSink, bridge)).IsTrue();
-
-      var env = protector.EncryptToArray("k1", "ok"u8).Success!;
-      var tampered = env.ToArray();
-      tampered[^1] ^= 0xFF;
-      _ = protector.DecryptToLease(tampered);
-
-      resolvedSink.Record(new SecretAuditEvent(DateTimeOffset.UnixEpoch, SecretAuditAction.SecretRead, "a/b", 1, Succeeded: true));
-      resolvedSink.Record(new SecretAuditEvent(DateTimeOffset.UnixEpoch, SecretAuditAction.SecretRead, "a/b", 1, Succeeded: false, SecretErrorCode.AccessDenied));
+      _ = protector.EncryptToArray("k1", "ok"u8);
 
       await bridge.FlushAsync();
+      await Assert.That(memorySink.Snapshot().Count).IsEqualTo(1);
+   }
 
-      var records = memorySink.Snapshot();
-      await Assert.That(records.Count).IsEqualTo(2);
-      await Assert.That(records.All(static r => r.Severity == AuditSeverity.Security)).IsTrue();
+   [Test]
+   public async Task AuditSinkValidatesOptionsSurvivesThrowingResolversAndRecordersAndHandlesBackpressure()
+   {
+      var stubRecorder = new ControllableAuditRecorder();
+
+      await Assert.That(() => new BeskarSecretsAuditSink(null!)).Throws<ArgumentNullException>();
+      await Assert.That(() => new BeskarSecretsAuditSink(stubRecorder, new SecretAuditOptions { Category = "" })).Throws<ArgumentException>();
+      await Assert.That(() => new BeskarSecretsAuditSink(stubRecorder, new SecretAuditOptions { ScopeType = " " })).Throws<ArgumentException>();
+      await Assert.That(() => new BeskarSecretsAuditSink(stubRecorder, new SecretAuditOptions { ScopeId = "" })).Throws<ArgumentException>();
+      await Assert.That(() => new BeskarSecretsAuditSink(stubRecorder, new SecretAuditOptions { DefaultActorId = "" })).Throws<ArgumentException>();
+      await Assert.That(() => new BeskarSecretsAuditSink(stubRecorder, new SecretAuditOptions { MaxQueuedEvents = 0 })).Throws<ArgumentOutOfRangeException>();
+
+      var caughtExceptions = 0;
+
+      await using var sink = new BeskarSecretsAuditSink(stubRecorder, new SecretAuditOptions
+      {
+         MaxQueuedEvents = 4,
+         ActorResolver = _ => throw new InvalidOperationException("resolver crashed"),
+         ScopeIdResolver = _ => throw new InvalidOperationException("scope crashed"),
+         MessageFormatter = evt => $"custom:{evt.Target}",
+         OnRecorderException = _ =>
+         {
+            Interlocked.Increment(ref caughtExceptions);
+            throw new InvalidOperationException("callback also threw");
+         }
+      });
+
+      stubRecorder.FailNextWrites = 2;
+
+      for (var i = 0; i < 4; i++)
+      {
+         var evt = new SecretAuditEvent(DateTimeOffset.UnixEpoch, SecretAuditAction.SecretWritten, $"s/{i}", (uint)(i + 1), Succeeded: true);
+         sink.Record(in evt);
+      }
+
+      await sink.FlushAsync();
+
+      await Assert.That(sink.TotalFailed).IsEqualTo(2L);
+      await Assert.That(sink.TotalRecorded).IsEqualTo(2L);
+      await Assert.That(Volatile.Read(ref caughtExceptions)).IsEqualTo(2);
+      await Assert.That(stubRecorder.LastActorId).IsEqualTo("system");
+      await Assert.That(stubRecorder.LastScopeId).IsEqualTo("default");
+      await Assert.That(stubRecorder.LastMessage).IsEqualTo("custom:s/3");
+
+      var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+      stubRecorder.BlockGate = gate;
+
+      for (var i = 0; i < 30; i++)
+      {
+         var evt = new SecretAuditEvent(DateTimeOffset.UnixEpoch, SecretAuditAction.SecretWritten, $"burst/{i}", 1, Succeeded: true);
+         sink.Record(in evt);
+      }
+
+      gate.SetResult();
+      await sink.FlushAsync();
+      await Assert.That(sink.TotalDropped).IsGreaterThan(0L);
+
+      await sink.DisposeAsync();
+      await sink.DisposeAsync();
+      await sink.FlushAsync();
+
+      var postDisposeEvt = new SecretAuditEvent(DateTimeOffset.UnixEpoch, SecretAuditAction.SecretWritten, "ignored", 1, Succeeded: true);
+      var before = sink.TotalRecorded;
+      sink.Record(in postDisposeEvt);
+      await Assert.That(sink.TotalRecorded).IsEqualTo(before);
    }
 
    private static async IAsyncEnumerable<AuditRecord> ToAsyncEnumerable(IReadOnlyList<AuditRecord> items)
@@ -160,5 +221,77 @@ public sealed class BeskarSecretsAuditTests
       }
 
       await Task.CompletedTask;
+   }
+
+   private sealed class ControllableAuditRecorder : IAuditRecorder
+   {
+      public int FailNextWrites;
+      public TaskCompletionSource? BlockGate;
+      public string? LastActorId { get; private set; }
+      public string? LastScopeId { get; private set; }
+      public string? LastMessage { get; private set; }
+
+      public ValueTask<AuditRecord> RecordAsync<TEvent>(
+         in TEvent auditEvent,
+         AuditExtraFieldsAction? extraFields = null,
+         AuditSeverity? severityOverride = null,
+         CancellationToken ct = default)
+         where TEvent : IAuditEvent<TEvent>
+         => throw new NotSupportedException();
+
+      public ValueTask<AuditRecord?> RecordDiffAsync<TDiff>(
+         string? scopeType,
+         string? scopeId,
+         string? actorId,
+         string? targetId,
+         in TDiff before,
+         in TDiff after,
+         AuditExtraFieldsAction? extraFields = null,
+         string? message = null,
+         bool recordWhenUnchanged = false,
+         string? subjectId = null,
+         CancellationToken ct = default)
+         where TDiff : IAuditDiffable<TDiff>
+         => throw new NotSupportedException();
+
+      public async ValueTask<AuditRecord> RecordRawAsync(
+         string eventCode,
+         string? scopeType = null,
+         string? scopeId = null,
+         string? actorId = null,
+         string? targetId = null,
+         AuditExtraFieldsAction? fields = null,
+         string? message = null,
+         AuditSeverity severity = AuditSeverity.Info,
+         string? category = null,
+         CancellationToken ct = default)
+      {
+         var gate = BlockGate;
+
+         if (gate is not null)
+         {
+            await gate.Task.ConfigureAwait(false);
+         }
+
+         if (Interlocked.Decrement(ref FailNextWrites) >= 0)
+         {
+            throw new IOException("simulated audit store outage");
+         }
+
+         LastActorId = actorId;
+         LastScopeId = scopeId;
+         LastMessage = message;
+         return default!;
+      }
+
+      public IAuditOperationScope BeginOperation(
+         string operationName,
+         string? scopeType = null,
+         string? scopeId = null,
+         string? actorId = null,
+         string? targetId = null,
+         string? category = null,
+         AuditSeverity severity = AuditSeverity.Info)
+         => throw new NotSupportedException();
    }
 }

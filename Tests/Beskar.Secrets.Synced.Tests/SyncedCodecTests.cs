@@ -1,59 +1,319 @@
+using System.Security.Cryptography;
 using Beskar.Secrets.Contracts.Enums;
-using Beskar.Secrets.Contracts.Primitives;
 using Beskar.Secrets.Keys;
 using Beskar.Secrets.Synced.Codecs;
 using Beskar.Secrets.Synced.Enums;
 using Beskar.Secrets.Synced.Models;
+using TUnit.Assertions;
+using TUnit.Assertions.Extensions;
+using TUnit.Core;
 
 namespace Beskar.Secrets.Synced.Tests;
 
 public sealed class SyncedCodecTests
 {
    [Test]
-   public async Task NotificationCodecRoundtripsAndRejectsMalformedFrames()
+   [MatrixDataSource]
+   public async Task NotificationCodecRoundtripsAllEntityMutationAndRevisionCombinations(
+      [Matrix(SyncedEntityKind.Secret, SyncedEntityKind.Key)] SyncedEntityKind entityKind,
+      [Matrix(
+         SyncedMutationKind.PutSecret,
+         SyncedMutationKind.DeleteSecret,
+         SyncedMutationKind.UndeleteSecret,
+         SyncedMutationKind.DestroySecret,
+         SyncedMutationKind.CreateKey,
+         SyncedMutationKind.RotateKey,
+         SyncedMutationKind.RevokeKey)] SyncedMutationKind mutationKind,
+      [Matrix(0L, 1L, 987654321L, long.MaxValue)] long revision)
    {
-      var original = new SecretSyncNotification(42L, SyncedEntityKind.Secret, SyncedMutationKind.PutSecret, "payments/key", "node-a");
-      var wire = SecretSyncNotificationCodec.Encode(in original);
-      var decoded = SecretSyncNotificationCodec.Decode(wire);
+      var original = new SecretSyncNotification(revision, entityKind, mutationKind, "payments/stripe/日本語", "node-eu-west-1");
+      var encoded = SecretSyncNotificationCodec.Encode(in original);
+      var decoded = SecretSyncNotificationCodec.Decode(encoded);
 
       await Assert.That(decoded.IsSuccess).IsTrue();
       await Assert.That(decoded.Success).IsEqualTo(original);
-      await Assert.That(SecretSyncNotificationCodec.Decode(wire[..5]).Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
-
-      var badVersion = wire.ToArray();
-      badVersion[4] = 99;
-      await Assert.That(SecretSyncNotificationCodec.Decode(badVersion).Error.Code).IsEqualTo(SecretErrorCode.UnsupportedVersion);
    }
 
    [Test]
-   public async Task PayloadCodecBindsTargetVersionAndEpochIntoRowAad()
+   [Arguments(0, SecretErrorCode.CorruptedData)]
+   [Arguments(4, SecretErrorCode.CorruptedData)]
+   [Arguments(18, SecretErrorCode.CorruptedData)]
+   public async Task NotificationCodecRejectsTruncatedFrames(int truncatedLen, SecretErrorCode expectedError)
    {
-      using var key = SecretLease.CreateRandom(32);
-      using var ring = new EpochSealingKeyRing(key.AsSpan(), initialEpoch: 1);
+      var frame = SecretSyncNotificationCodec.Encode(new SecretSyncNotification(5, SyncedEntityKind.Secret, SyncedMutationKind.PutSecret, "a/b", "n1"));
+      var result = SecretSyncNotificationCodec.Decode(frame[..truncatedLen]);
 
-      var sealedRow = SecretSyncPayloadCodec.SealPutSecret(
-         ring,
-         CipherAlgorithm.Aes256Gcm,
-         "billing/secret",
-         1u,
-         "secret-bytes"u8,
-         DateTimeOffset.UnixEpoch,
-         expiresAt: null,
-         maxVersions: 0,
-         tags: null).Success;
+      await Assert.That(result.Failed).IsTrue();
+      await Assert.That(result.Error.Code).IsEqualTo(expectedError);
+   }
 
-      var validRecord = new EncryptedBackingRecord(1L, SyncedEntityKind.Secret, "billing/secret", 1u, sealedRow.Epoch, 0L, sealedRow.Ciphertext);
-      var swappedName = validRecord with { TargetName = "other/secret" };
-      var swappedVersion = validRecord with { Version = 2u };
-      var swappedEpoch = validRecord with { Epoch = 2u };
+   [Test]
+   [Arguments(0, SecretErrorCode.CorruptedData)]
+   [Arguments(4, SecretErrorCode.UnsupportedVersion)]
+   [Arguments(13, SecretErrorCode.CorruptedData)]
+   [Arguments(14, SecretErrorCode.CorruptedData)]
+   [Arguments(15, SecretErrorCode.CorruptedData)]
+   [Arguments(16, SecretErrorCode.CorruptedData)]
+   public async Task NotificationCodecRejectsCorruptedHeaderFields(int offset, SecretErrorCode expectedError)
+   {
+      var frame = SecretSyncNotificationCodec.Encode(new SecretSyncNotification(5, SyncedEntityKind.Secret, SyncedMutationKind.PutSecret, "secret", "node-1"));
+      var mutated = frame.ToArray();
+      mutated[offset] = 0x7F;
 
-      using (var plain = SecretSyncPayloadCodec.UnsealRow(ring, in validRecord).Success!)
+      var result = SecretSyncNotificationCodec.Decode(mutated);
+      await Assert.That(result.Failed).IsTrue();
+      await Assert.That(result.Error.Code).IsEqualTo(expectedError);
+   }
+
+   [Test]
+   public async Task NotificationCodecRejectsTrailingBytesEmptyStringsAndUndefinedEnums()
+   {
+      var emptyStrings = new SecretSyncNotification(1, SyncedEntityKind.Secret, SyncedMutationKind.PutSecret, "", "");
+      var encodedEmpty = SecretSyncNotificationCodec.Encode(in emptyStrings);
+      var decodedEmpty = SecretSyncNotificationCodec.Decode(encodedEmpty);
+      await Assert.That(decodedEmpty.IsSuccess).IsTrue();
+      await Assert.That(decodedEmpty.Success.TargetName).IsEqualTo(string.Empty);
+      await Assert.That(decodedEmpty.Success.OriginNodeId).IsEqualTo(string.Empty);
+
+      byte[] trailing = [.. encodedEmpty, 0x00];
+      await Assert.That(SecretSyncNotificationCodec.Decode(trailing).Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+
+      await Assert.That(() => SecretSyncNotificationCodec.Encode(new SecretSyncNotification(1, (SyncedEntityKind)99, SyncedMutationKind.PutSecret, "a", "n"))).Throws<ArgumentOutOfRangeException>();
+      await Assert.That(() => SecretSyncNotificationCodec.Encode(new SecretSyncNotification(1, SyncedEntityKind.Secret, (SyncedMutationKind)99, "a", "n"))).Throws<ArgumentOutOfRangeException>();
+   }
+
+   [Test]
+   [MatrixDataSource]
+   public async Task PayloadCodecRoundtripsEveryMutationKindAcrossAlgorithms(
+      [Matrix(CipherAlgorithm.Aes256Gcm, CipherAlgorithm.ChaCha20Poly1305)] CipherAlgorithm algorithm,
+      [Matrix("put", "putEmpty", "delete", "undelete", "destroyOne", "destroyAll", "createKey", "rotateKey", "revokeKey")] string operation)
+   {
+      var key = new byte[32];
+      var keyMat = new byte[32];
+      RandomNumberGenerator.Fill(key);
+      RandomNumberGenerator.Fill(keyMat);
+      using var epochs = new EpochSealingKeyRing(key, 1);
+
+      var now = new DateTimeOffset(2026, 6, 15, 0, 0, 0, TimeSpan.Zero);
+      var entityKind = SyncedEntityKind.Secret;
+      uint version = 1;
+
+      var sealedRes = operation switch
       {
-         await Assert.That(plain.Length).IsGreaterThan(0);
+         "put" => SecretSyncPayloadCodec.SealPutSecret(epochs, algorithm, "sec/a", 1, "payload-data"u8, now, now.AddHours(1), 5, new Dictionary<string, string> { ["k"] = "v" }),
+         "putEmpty" => SecretSyncPayloadCodec.SealPutSecret(epochs, algorithm, "sec/a", 1, [], now, null, 0, null),
+         "delete" => SecretSyncPayloadCodec.SealSecretLifecycleMutation(epochs, algorithm, SyncedMutationKind.DeleteSecret, "sec/a", 1, now),
+         "undelete" => SecretSyncPayloadCodec.SealSecretLifecycleMutation(epochs, algorithm, SyncedMutationKind.UndeleteSecret, "sec/a", 1, now),
+         "destroyOne" => SecretSyncPayloadCodec.SealDestroySecret(epochs, algorithm, "sec/a", 1, now),
+         "destroyAll" => SealDestroyAll(epochs, algorithm, now, out version),
+         "createKey" => SealCreateKeyHelper(epochs, algorithm, keyMat, now, out entityKind),
+         "rotateKey" => SealRotateKeyHelper(epochs, algorithm, keyMat, now, out entityKind, out version),
+         "revokeKey" => SealRevokeKeyHelper(epochs, algorithm, out entityKind, out version),
+         _ => throw new InvalidOperationException()
+      };
+
+      await Assert.That(sealedRes.IsSuccess).IsTrue();
+      await Assert.That(sealedRes.Success.Epoch).IsEqualTo(1u);
+
+      var record = new EncryptedBackingRecord(10, entityKind, "sec/a", version, 1, now.UtcTicks, sealedRes.Success.Ciphertext);
+      var unsealed = SecretSyncPayloadCodec.UnsealRow(epochs, in record);
+      await Assert.That(unsealed.IsSuccess).IsTrue();
+
+      using var lease = unsealed.Success!;
+      await Assert.That(lease.Length).IsGreaterThan(0);
+   }
+
+   [Test]
+   [Arguments("swapTarget", SecretErrorCode.AuthenticationFailed)]
+   [Arguments("swapVersion", SecretErrorCode.AuthenticationFailed)]
+   [Arguments("swapEntityKind", SecretErrorCode.AuthenticationFailed)]
+   [Arguments("swapEpochMeta", SecretErrorCode.AuthenticationFailed)]
+   [Arguments("corruptMagic", SecretErrorCode.CorruptedData)]
+   [Arguments("corruptWireVersion", SecretErrorCode.UnsupportedVersion)]
+   [Arguments("corruptAlgorithm", SecretErrorCode.UnsupportedAlgorithm)]
+   [Arguments("flipNonce", SecretErrorCode.AuthenticationFailed)]
+   [Arguments("flipTag", SecretErrorCode.AuthenticationFailed)]
+   [Arguments("flipCiphertext", SecretErrorCode.AuthenticationFailed)]
+   [Arguments("truncateFrame", SecretErrorCode.CorruptedData)]
+   [Arguments("appendTrailing", SecretErrorCode.CorruptedData)]
+   [Arguments("unknownEpoch", SecretErrorCode.InvalidEpoch)]
+   public async Task PayloadCodecRowUnsealFailsClosedUnderEveryTamperAndSwapAttack(string attack, SecretErrorCode expectedError)
+   {
+      var key1 = new byte[32];
+      var key2 = new byte[32];
+      RandomNumberGenerator.Fill(key1);
+      RandomNumberGenerator.Fill(key2);
+
+      using var epochs = new EpochSealingKeyRing(key1, 1);
+      using var otherEpochs = new EpochSealingKeyRing(key2, 2);
+
+      var now = new DateTimeOffset(2026, 6, 15, 0, 0, 0, TimeSpan.Zero);
+      var sealedRow = SecretSyncPayloadCodec.SealPutSecret(epochs, CipherAlgorithm.Aes256Gcm, "payments/key", 3, "secret-bytes"u8, now, null, 0, null).Success;
+
+      var target = "payments/key";
+      uint version = 3;
+      var entityKind = SyncedEntityKind.Secret;
+      uint epoch = sealedRow.Epoch;
+      var payload = sealedRow.Ciphertext.ToArray();
+      var ringToUse = epochs;
+
+      switch (attack)
+      {
+         case "swapTarget":
+            target = "payments/other";
+            break;
+         case "swapVersion":
+            version = 4;
+            break;
+         case "swapEntityKind":
+            entityKind = SyncedEntityKind.Key;
+            break;
+         case "swapEpochMeta":
+            epoch = 2;
+            break;
+         case "corruptMagic":
+            payload[0] ^= 0xFF;
+            break;
+         case "corruptWireVersion":
+            payload[4] = 99;
+            break;
+         case "corruptAlgorithm":
+            payload[5] = 99;
+            break;
+         case "flipNonce":
+            payload[12] ^= 0x01;
+            break;
+         case "flipTag":
+            payload[28] ^= 0x80;
+            break;
+         case "flipCiphertext":
+            payload[^1] ^= 0x01;
+            break;
+         case "truncateFrame":
+            payload = payload[..20];
+            break;
+         case "appendTrailing":
+            payload = [.. payload, 0x01];
+            break;
+         case "unknownEpoch":
+            ringToUse = otherEpochs;
+            break;
       }
 
-      await Assert.That(SecretSyncPayloadCodec.UnsealRow(ring, in swappedName).Error.Code).IsEqualTo(SecretErrorCode.AuthenticationFailed);
-      await Assert.That(SecretSyncPayloadCodec.UnsealRow(ring, in swappedVersion).Error.Code).IsEqualTo(SecretErrorCode.AuthenticationFailed);
-      await Assert.That(SecretSyncPayloadCodec.UnsealRow(ring, in swappedEpoch).Error.Code).IsEqualTo(SecretErrorCode.AuthenticationFailed);
+      var record = new EncryptedBackingRecord(1, entityKind, target, version, epoch, now.UtcTicks, payload);
+      var result = SecretSyncPayloadCodec.UnsealRow(ringToUse, in record);
+
+      await Assert.That(result.Failed).IsTrue();
+      await Assert.That(result.Error.Code).IsEqualTo(expectedError);
+   }
+
+   [Test]
+   [MatrixDataSource]
+   public async Task PayloadCodecSnapshotSealAndUnsealEnforcesRevisionAndEpochBinding(
+      [Matrix(CipherAlgorithm.Aes256Gcm, CipherAlgorithm.ChaCha20Poly1305)] CipherAlgorithm algorithm,
+      [Matrix("valid", "swapRevision", "swapEpoch", "flipCiphertext", "corruptMagic", "truncate")] string scenario)
+   {
+      var key = new byte[32];
+      RandomNumberGenerator.Fill(key);
+      using var epochs = new EpochSealingKeyRing(key, 1);
+
+      var plaintext = new byte[256];
+      RandomNumberGenerator.Fill(plaintext);
+      var now = new DateTimeOffset(2026, 6, 15, 0, 0, 0, TimeSpan.Zero);
+
+      var sealedSnap = SecretSyncPayloadCodec.SealSnapshot(epochs, algorithm, 42, plaintext).Success;
+      long snapRev = 42;
+      uint epoch = sealedSnap.Epoch;
+      var payload = sealedSnap.Ciphertext.ToArray();
+
+      switch (scenario)
+      {
+         case "swapRevision":
+            snapRev = 43;
+            break;
+         case "swapEpoch":
+            epoch = 2;
+            break;
+         case "flipCiphertext":
+            payload[^1] ^= 0x01;
+            break;
+         case "corruptMagic":
+            payload[0] ^= 0xFF;
+            break;
+         case "truncate":
+            payload = payload[..12];
+            break;
+      }
+
+      var snap = new EncryptedBackingSnapshot(snapRev, epoch, now.UtcTicks, payload);
+      var unsealed = SecretSyncPayloadCodec.UnsealSnapshot(epochs, in snap);
+
+      if (scenario == "valid")
+      {
+         await Assert.That(unsealed.IsSuccess).IsTrue();
+         using var lease = unsealed.Success!;
+         await Assert.That(lease.AsSpan().SequenceEqual(plaintext)).IsTrue();
+      }
+      else
+      {
+         await Assert.That(unsealed.Failed).IsTrue();
+      }
+   }
+
+   [Test]
+   public async Task PayloadCodecRejectsInvalidKeyMaterialLengths()
+   {
+      var key = new byte[32];
+      RandomNumberGenerator.Fill(key);
+      using var epochs = new EpochSealingKeyRing(key, 1);
+      var now = new DateTimeOffset(2026, 6, 15, 0, 0, 0, TimeSpan.Zero);
+
+      await Assert.That(SecretSyncPayloadCodec.SealCreateKey(epochs, CipherAlgorithm.Aes256Gcm, "k", new byte[16], CipherAlgorithm.Aes256Gcm, KeyPurpose.EnvelopeEncryption, now, null).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+      await Assert.That(SecretSyncPayloadCodec.SealRotateKey(epochs, CipherAlgorithm.Aes256Gcm, "k", 2, new byte[16], null, now, null).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+   }
+
+   private static Beskar.Memory.Results.Result<(uint Epoch, byte[] Ciphertext), Beskar.Secrets.Contracts.Primitives.SecretError> SealDestroyAll(
+      EpochSealingKeyRing epochs,
+      CipherAlgorithm alg,
+      DateTimeOffset now,
+      out uint version)
+   {
+      version = 0;
+      return SecretSyncPayloadCodec.SealDestroySecret(epochs, alg, "sec/a", null, now);
+   }
+
+   private static Beskar.Memory.Results.Result<(uint Epoch, byte[] Ciphertext), Beskar.Secrets.Contracts.Primitives.SecretError> SealCreateKeyHelper(
+      EpochSealingKeyRing epochs,
+      CipherAlgorithm alg,
+      byte[] keyMat,
+      DateTimeOffset now,
+      out SyncedEntityKind kind)
+   {
+      kind = SyncedEntityKind.Key;
+      return SecretSyncPayloadCodec.SealCreateKey(epochs, alg, "sec/a", keyMat, alg, KeyPurpose.EnvelopeEncryption, now, now.AddDays(30));
+   }
+
+   private static Beskar.Memory.Results.Result<(uint Epoch, byte[] Ciphertext), Beskar.Secrets.Contracts.Primitives.SecretError> SealRotateKeyHelper(
+      EpochSealingKeyRing epochs,
+      CipherAlgorithm alg,
+      byte[] keyMat,
+      DateTimeOffset now,
+      out SyncedEntityKind kind,
+      out uint version)
+   {
+      kind = SyncedEntityKind.Key;
+      version = 2;
+      return SecretSyncPayloadCodec.SealRotateKey(epochs, alg, "sec/a", 2, keyMat, CipherAlgorithm.ChaCha20Poly1305, now, TimeSpan.FromDays(30));
+   }
+
+   private static Beskar.Memory.Results.Result<(uint Epoch, byte[] Ciphertext), Beskar.Secrets.Contracts.Primitives.SecretError> SealRevokeKeyHelper(
+      EpochSealingKeyRing epochs,
+      CipherAlgorithm alg,
+      out SyncedEntityKind kind,
+      out uint version)
+   {
+      kind = SyncedEntityKind.Key;
+      version = 1;
+      return SecretSyncPayloadCodec.SealRevokeKey(epochs, alg, "sec/a", 1);
    }
 }

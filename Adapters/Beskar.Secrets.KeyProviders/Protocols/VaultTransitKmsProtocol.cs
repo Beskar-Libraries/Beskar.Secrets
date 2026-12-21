@@ -142,6 +142,12 @@ public sealed class VaultTransitKmsProtocol : IHttpKmsProtocol
          if (!reader.ValueIsEscaped)
          {
             var valueSpan = reader.ValueSpan;
+
+            if (valueSpan.IsEmpty)
+            {
+               return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Vault Transit decrypt response returned empty data.plaintext."));
+            }
+
             var maxDecoded = Base64.GetMaxDecodedFromUtf8Length(valueSpan.Length);
             using var decodedOwner = new SpanOwner<byte>(maxDecoded, clearArray: true);
 
@@ -149,7 +155,7 @@ public sealed class VaultTransitKmsProtocol : IHttpKmsProtocol
             {
                var status = Base64.DecodeFromUtf8(valueSpan, decodedOwner.Span, out _, out var written);
 
-               if (status != OperationStatus.Done)
+               if (status != OperationStatus.Done || written == 0)
                {
                   return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Failed to base64-decode Vault Transit decrypt response."));
                }
@@ -163,6 +169,11 @@ public sealed class VaultTransitKmsProtocol : IHttpKmsProtocol
          }
 
          var fallback = reader.GetBytesFromBase64();
+
+         if (fallback.Length == 0)
+         {
+            return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Vault Transit decrypt response returned empty data.plaintext."));
+         }
 
          try
          {

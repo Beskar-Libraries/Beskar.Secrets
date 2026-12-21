@@ -952,7 +952,14 @@ public sealed class InMemorySecretVault : ISecretVault
    {
       for (var i = 0; i < observers.Length; i++)
       {
-         observers[i].OnChanged(in changeEvent);
+         try
+         {
+            observers[i].OnChanged(in changeEvent);
+         }
+         catch
+         {
+            // ignored
+         }
       }
    }
 

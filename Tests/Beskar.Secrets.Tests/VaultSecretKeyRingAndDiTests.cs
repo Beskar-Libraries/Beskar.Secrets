@@ -1,92 +1,168 @@
-using Beskar.Secrets.Access;
+using System.Diagnostics.Metrics;
+using System.Text;
 using Beskar.Secrets.Contracts.Enums;
 using Beskar.Secrets.Contracts.Interfaces;
 using Beskar.Secrets.Contracts.Models;
 using Beskar.Secrets.Crypto;
+using Beskar.Secrets.Diagnostics;
 using Beskar.Secrets.Extensions;
 using Beskar.Secrets.Keys;
 using Beskar.Secrets.Tests.Support;
 using Beskar.Secrets.Vault;
 using Microsoft.Extensions.DependencyInjection;
+using TUnit.Assertions;
+using TUnit.Assertions.Extensions;
+using TUnit.Core;
 
 namespace Beskar.Secrets.Tests;
 
 public sealed class VaultSecretKeyRingAndDiTests
 {
    [Test]
-   public async Task VaultSecretKeyRingDecryptsExpiredHistoricalVersionsAndGuardsPruningAndActiveRevocation()
+   [MatrixDataSource]
+   public async Task VaultSecretKeyRingDerivesDomainSeparatedKeysAcrossAlgorithmsAndPurposes(
+      [Matrix(CipherAlgorithm.Aes256Gcm, CipherAlgorithm.ChaCha20Poly1305)] CipherAlgorithm algorithm,
+      [Matrix(KeyPurpose.EnvelopeEncryption, KeyPurpose.SymmetricSigning)] KeyPurpose purpose)
    {
-      var clock = new FakeTimeProvider(new DateTimeOffset(2026, 7, 1, 12, 0, 0, TimeSpan.Zero));
+      var clock = new FakeTimeProvider(new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero));
       using var vault = new InMemorySecretVault(clock);
-      using var keyRing = vault.AsKeyRing();
+      using var ringA = new VaultSecretKeyRing(vault, algorithm, purpose, "tenant-a"u8);
+      using var ringB = new VaultSecretKeyRing(vault, algorithm, purpose, "tenant-b"u8);
 
-      await Assert.That(keyRing.CreateKey("tenant-byok", lifetime: TimeSpan.FromMinutes(30)).IsSuccess).IsTrue();
+      var created = ringA.CreateKey("app/master", algorithm, purpose, TimeSpan.FromMinutes(30));
+      await Assert.That(created.IsSuccess).IsTrue();
+      await Assert.That(created.Success.Version).IsEqualTo(1u);
 
-      var blockedPrune = await vault.SetUtf8Async("tenant-byok", "prune-attempt", new SecretPutOptions { MaxVersions = 1 });
-      await Assert.That(blockedPrune.Error.Code).IsEqualTo(SecretErrorCode.OperationGuarded);
+      var keyA = new byte[32];
+      var keyB = new byte[32];
+      await Assert.That(ringA.ExportPrimaryKey("app/master", purpose, keyA).IsSuccess).IsTrue();
+      await Assert.That(ringB.ExportPrimaryKey("app/master", purpose, keyB).IsSuccess).IsTrue();
+      await Assert.That(keyA.SequenceEqual(keyB)).IsFalse();
 
-      var blockedRevoke = keyRing.RevokeKey("tenant-byok", 1);
-      await Assert.That(blockedRevoke.Error.Code).IsEqualTo(SecretErrorCode.OperationGuarded);
+      var wrongPurpose = purpose == KeyPurpose.EnvelopeEncryption ? KeyPurpose.SymmetricSigning : KeyPurpose.EnvelopeEncryption;
+      await Assert.That(ringA.CreateKey("bad", algorithm, wrongPurpose).Error.Code).IsEqualTo(SecretErrorCode.InvalidPurpose);
+      await Assert.That(ringA.ExportPrimaryKey("app/master", wrongPurpose, keyA).Error.Code).IsEqualTo(SecretErrorCode.InvalidPurpose);
+      await Assert.That(ringA.ExportKeyVersion("app/master", 1, wrongPurpose, keyA).Error.Code).IsEqualTo(SecretErrorCode.InvalidPurpose);
+      await Assert.That(ringA.ExportPrimaryKey("app/master", purpose, new byte[8]).Error.Code).IsEqualTo(SecretErrorCode.BufferTooSmall);
 
-      var protector = new EnvelopeProtector(keyRing, clock);
-      var aad = "tenant:acme"u8.ToArray();
-      var envV1 = protector.EncryptToArray("tenant-byok", "historical-payload"u8, aad).Success!;
+      clock.Advance(TimeSpan.FromMinutes(31));
+      await Assert.That(ringA.ExportPrimaryKey("app/master", purpose, keyA).Error.Code).IsEqualTo(SecretErrorCode.KeyExpired);
 
-      clock.Advance(TimeSpan.FromMinutes(45));
+      var historicalBuf = new byte[32];
+      var historical = ringA.ExportKeyVersion("app/master", 1, purpose, historicalBuf);
+      await Assert.That(historical.IsSuccess).IsTrue();
+      await Assert.That(historicalBuf.SequenceEqual(keyA)).IsTrue();
 
-      await Assert.That(protector.EncryptToArray("tenant-byok", "blocked"u8, aad).Error.Code).IsEqualTo(SecretErrorCode.KeyExpired);
-
-      using (var decV1 = protector.DecryptToLease(envV1, aad).Success!)
-      {
-         await Assert.That(decV1.ExposeUtf8String()).IsEqualTo("historical-payload");
-      }
-
-      var rotated = keyRing.RotateKey("tenant-byok", lifetime: TimeSpan.FromDays(30));
+      var rotated = ringA.RotateKey("app/master");
       await Assert.That(rotated.IsSuccess).IsTrue();
       await Assert.That(rotated.Success.Version).IsEqualTo(2u);
+      await Assert.That(ringA.NeedsRewrap("app/master", 1)).IsTrue();
+      await Assert.That(ringA.NeedsRewrap("app/master", 2)).IsFalse();
+      await Assert.That(ringA.GetPrimaryKeyInfo("app/master").Success.Version).IsEqualTo(2u);
+      await Assert.That(ringA.ListKeys().Count).IsEqualTo(2);
+
+      await Assert.That(ringA.RevokeKey("app/master", 2).Error.Code).IsEqualTo(SecretErrorCode.OperationGuarded);
+      await Assert.That(ringA.RevokeKey("app/master", 1).IsSuccess).IsTrue();
+      await Assert.That(ringA.ExportKeyVersion("app/master", 1, purpose, historicalBuf).Error.Code).IsEqualTo(SecretErrorCode.KeyRevoked);
+   }
+
+   [Test]
+   public async Task VaultSecretKeyRingHandlesEmptySecretsEnvelopeRewrapAndOwnershipSemantics()
+   {
+      var vault = new InMemorySecretVault();
+      await vault.SetUtf8Async("empty/secret", "");
+      await vault.SetUtf8Async("customer/key", "initial-byok-secret-v1", SecretPutOptions.ForEncryptionKey());
+
+      using var ring = vault.AsKeyRing();
+      await Assert.That(ring.ExportPrimaryKey("empty/secret", KeyPurpose.EnvelopeEncryption, new byte[32]).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+      await Assert.That(ring.ExportKeyVersion("empty/secret", 1, KeyPurpose.EnvelopeEncryption, new byte[32]).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+      await Assert.That(ring.ExportPrimaryKey("missing", KeyPurpose.EnvelopeEncryption, new byte[32]).Error.Code).IsEqualTo(SecretErrorCode.KeyNotFound);
+
+      var protector = new EnvelopeProtector(ring);
+      var envV1 = protector.EncryptToArray("customer/key", Encoding.UTF8.GetBytes("customer-row")).Success!;
+
+      await vault.SetUtf8Async("customer/key", "rotated-byok-secret-v2", SecretPutOptions.ForEncryptionKey());
+      await Assert.That(protector.NeedsRewrap(envV1)).IsTrue();
 
       var envV2 = protector.RewrapToArray(envV1).Success!;
       await Assert.That(protector.NeedsRewrap(envV2)).IsFalse();
 
-      using (var decV2 = protector.DecryptToLease(envV2, aad).Success!)
-      {
-         await Assert.That(decV2.ExposeUtf8String()).IsEqualTo("historical-payload");
-      }
+      using var decrypted = protector.DecryptToLease(envV2).Success!;
+      await Assert.That(decrypted.ExposeUtf8String()).IsEqualTo("customer-row");
 
-      using var scopedDeny = vault.CreateScoped("blocked", [SecretPolicyRule.Deny("tenant-byok", SecretPermission.Read)], clock);
-      await Assert.That((await scopedDeny.GetHistoricalForDecryptionAsync("tenant-byok", 1)).Error.Code).IsEqualTo(SecretErrorCode.AccessDenied);
+      ring.Dispose();
+      await Assert.That(() => ring.ListKeys()).Throws<ObjectDisposedException>();
+
+      using var ownedRing = new VaultSecretKeyRing(vault, leaveOpen: false);
+      ownedRing.Dispose();
+      await Assert.That(() => vault.Get("customer/key")).Throws<ObjectDisposedException>();
    }
 
    [Test]
-   public async Task CoreDiRegistrationsPassStrictScopeAndBuildValidation()
+   public async Task CoreDiRegistrationsPassStrictScopeValidationAndEmitTelemetryMetrics()
    {
-      using var vault = new InMemorySecretVault();
-      using var keyRing = new InMemoryKeyRing();
-      keyRing.CreateKey("di-enc");
-      keyRing.CreateKey("di-mac", purpose: KeyPurpose.SymmetricSigning);
+      var dir = Path.Combine(Path.GetTempPath(), $"bsk-di-{Guid.NewGuid():N}");
+      Directory.CreateDirectory(dir);
+      var vaultPath = Path.Combine(dir, "di.bskv");
+      long recordedMeasurements = 0;
 
-      var services = new ServiceCollection();
-      services.AddBeskarSecrets(vault, keyRing);
-
-      await using var provider = services.BuildServiceProvider(new ServiceProviderOptions
+      using var listener = new MeterListener();
+      listener.InstrumentPublished = (instrument, meterListener) =>
       {
-         ValidateScopes = true,
-         ValidateOnBuild = true
-      });
+         if (instrument.Meter.Name == SecretMetrics.MeterName)
+         {
+            meterListener.EnableMeasurementEvents(instrument);
+         }
+      };
 
-      var resolvedVault = provider.GetRequiredService<ISecretVault>();
-      var resolvedRing = provider.GetRequiredService<IKeyRing>();
-      var envelope = provider.GetRequiredService<EnvelopeProtector>();
-      var stream = provider.GetRequiredService<ChunkedStreamProtector>();
-      var mac = provider.GetRequiredService<MacProtector>();
+      listener.SetMeasurementEventCallback<long>((_, value, _, _) => Interlocked.Add(ref recordedMeasurements, value));
+      listener.Start();
 
-      await Assert.That(ReferenceEquals(resolvedVault, vault)).IsTrue();
-      await Assert.That(ReferenceEquals(resolvedRing, keyRing)).IsTrue();
-      await Assert.That(stream).IsNotNull();
-      await Assert.That(mac).IsNotNull();
+      try
+      {
+         using var memVault = new InMemorySecretVault();
+         using var memRing = new InMemoryKeyRing();
+         var services = new ServiceCollection();
+         services.AddBeskarSecrets(memVault, memRing);
 
-      var sealedBytes = envelope.EncryptToArray("di-enc", "hello-di"u8).Success!;
-      using var opened = envelope.DecryptToLease(sealedBytes).Success!;
-      await Assert.That(opened.ExposeUtf8String()).IsEqualTo("hello-di");
+         using var provider = services.BuildServiceProvider(new ServiceProviderOptions
+         {
+            ValidateScopes = true,
+            ValidateOnBuild = true
+         });
+
+         await Assert.That(provider.GetRequiredService<ISecretVault>()).IsSameReferenceAs(memVault);
+         await Assert.That(provider.GetRequiredService<IKeyRing>()).IsSameReferenceAs(memRing);
+         await Assert.That(provider.GetRequiredService<EnvelopeProtector>()).IsNotNull();
+         await Assert.That(provider.GetRequiredService<ChunkedStreamProtector>()).IsNotNull();
+         await Assert.That(provider.GetRequiredService<MacProtector>()).IsNotNull();
+
+         memRing.CreateKey("metrics-key");
+         var env = provider.GetRequiredService<EnvelopeProtector>().EncryptToArray("metrics-key", "hello"u8).Success!;
+         using var lease = provider.GetRequiredService<EnvelopeProtector>().DecryptToLease(env).Success!;
+         await Assert.That(Interlocked.Read(ref recordedMeasurements)).IsGreaterThan(0L);
+
+         using var fileVault = new SealedFileVault(new SealedFileVaultOptions { FilePath = vaultPath, PassphraseIterations = 1_000 });
+         fileVault.InitializeWithPassphrase("di-pass");
+         var fileServices = new ServiceCollection();
+         fileServices.AddBeskarSecretsFileVault(fileVault);
+
+         using var fileProvider = fileServices.BuildServiceProvider(new ServiceProviderOptions
+         {
+            ValidateScopes = true,
+            ValidateOnBuild = true
+         });
+
+         await Assert.That(fileProvider.GetRequiredService<SealedFileVault>()).IsSameReferenceAs(fileVault);
+         await Assert.That(fileProvider.GetRequiredService<ISecretVault>()).IsSameReferenceAs(fileVault);
+         await Assert.That(fileProvider.GetRequiredService<IKeyRing>()).IsSameReferenceAs(fileVault.KeyRing);
+      }
+      finally
+      {
+         if (Directory.Exists(dir))
+         {
+            Directory.Delete(dir, recursive: true);
+         }
+      }
    }
 }
