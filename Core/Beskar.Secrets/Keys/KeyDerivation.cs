@@ -43,6 +43,16 @@ public static class KeyDerivation
    {
       ArgumentOutOfRangeException.ThrowIfLessThan(iterations, 1_000);
 
+      if (salt.IsEmpty)
+      {
+         throw new ArgumentException("Salt must not be empty.", nameof(salt));
+      }
+
+      if (destination.IsEmpty)
+      {
+         throw new ArgumentException("Destination buffer must not be empty.", nameof(destination));
+      }
+
       var byteCount = Encoding.UTF8.GetByteCount(passphrase);
       var passwordBytes = byteCount <= 256 ? stackalloc byte[byteCount] : new byte[byteCount];
 

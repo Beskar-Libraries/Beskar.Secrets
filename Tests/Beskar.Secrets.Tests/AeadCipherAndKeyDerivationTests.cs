@@ -187,6 +187,8 @@ public sealed class AeadCipherAndKeyDerivationTests
       await Assert.That(() => KeyDerivation.DeriveSubkey([], salt, "i"u8, new byte[32])).Throws<ArgumentException>();
       await Assert.That(() => KeyDerivation.DeriveSubkey(new byte[32], salt, "i"u8, [])).Throws<ArgumentException>();
       await Assert.That(() => KeyDerivation.DeriveKeyFromPassphrase("pw", salt, 999, new byte[32])).Throws<ArgumentOutOfRangeException>();
+      await Assert.That(() => KeyDerivation.DeriveKeyFromPassphrase("pw", [], 1_000, new byte[32])).Throws<ArgumentException>();
+      await Assert.That(() => KeyDerivation.DeriveKeyFromPassphrase("pw", salt, 1_000, [])).Throws<ArgumentException>();
    }
 
    [Test]

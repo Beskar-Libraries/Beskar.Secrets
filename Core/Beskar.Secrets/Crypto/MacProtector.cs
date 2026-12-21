@@ -157,16 +157,17 @@ public sealed class MacProtector
       Span<byte> destination)
    {
       var nameBytesLen = Encoding.UTF8.GetByteCount(keyName);
-      var infoLen = 10 + nameBytesLen + 4 + context.Length;
+      var infoLen = 10 + 4 + nameBytesLen + 4 + context.Length;
       Span<byte> info = infoLen <= 256 ? stackalloc byte[infoLen] : new byte[infoLen];
 
       "BSKM-HMAC:"u8.CopyTo(info);
-      Encoding.UTF8.GetBytes(keyName, info.Slice(10, nameBytesLen));
-      BinaryPrimitives.WriteUInt32BigEndian(info.Slice(10 + nameBytesLen, 4), keyVersion);
+      BinaryPrimitives.WriteInt32BigEndian(info.Slice(10, 4), nameBytesLen);
+      Encoding.UTF8.GetBytes(keyName, info.Slice(14, nameBytesLen));
+      BinaryPrimitives.WriteUInt32BigEndian(info.Slice(14 + nameBytesLen, 4), keyVersion);
 
       if (!context.IsEmpty)
       {
-         context.CopyTo(info[(14 + nameBytesLen)..]);
+         context.CopyTo(info[(18 + nameBytesLen)..]);
       }
 
       KeyDerivation.DeriveSubkey(rootKey, default, info, destination);

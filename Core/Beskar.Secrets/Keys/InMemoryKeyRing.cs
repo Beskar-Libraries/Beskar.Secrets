@@ -59,6 +59,11 @@ public sealed class InMemoryKeyRing : IKeyRing
          return new(SecretError.InvalidArgument("Unsupported key purpose."));
       }
 
+      if (lifetime.HasValue && lifetime.Value <= TimeSpan.Zero)
+      {
+         return new(SecretError.InvalidArgument("Key lifetime must be positive when specified."));
+      }
+
       var now = _timeProvider.GetUtcNow();
       var expiresAt = lifetime.HasValue ? now.Add(lifetime.Value) : (DateTimeOffset?)null;
 
@@ -75,6 +80,11 @@ public sealed class InMemoryKeyRing : IKeyRing
       if (string.IsNullOrWhiteSpace(keyName))
       {
          return new(SecretError.InvalidArgument("Key name must not be empty."));
+      }
+
+      if (lifetime.HasValue && lifetime.Value <= TimeSpan.Zero)
+      {
+         return new(SecretError.InvalidArgument("Key lifetime must be positive when specified."));
       }
 
       using var material = SecretLease.CreateRandom(KeyMaterial.KeySizeBytes);
@@ -127,6 +137,11 @@ public sealed class InMemoryKeyRing : IKeyRing
       KeyPurpose expectedPurpose,
       Span<byte> destination)
    {
+      if (string.IsNullOrWhiteSpace(keyName))
+      {
+         return new(SecretError.InvalidArgument("Key name must not be empty."));
+      }
+
       if (destination.Length < KeyMaterial.KeySizeBytes)
       {
          return new(SecretError.Create(SecretErrorCode.BufferTooSmall, "Destination buffer must be at least 32 bytes."));
@@ -167,7 +182,9 @@ public sealed class InMemoryKeyRing : IKeyRing
       uint version,
       KeyPurpose expectedPurpose,
       Span<byte> destination)
-      => ExportKeyVersion(keyName.AsSpan(), version, expectedPurpose, destination);
+      => string.IsNullOrWhiteSpace(keyName)
+         ? new(SecretError.InvalidArgument("Key name must not be empty."))
+         : ExportKeyVersion(keyName.AsSpan(), version, expectedPurpose, destination);
 
    /// <inheritdoc />
    public Result<KeyVersionInfo, SecretError> ExportKeyVersion(
@@ -176,6 +193,11 @@ public sealed class InMemoryKeyRing : IKeyRing
       KeyPurpose expectedPurpose,
       Span<byte> destination)
    {
+      if (keyName.IsWhiteSpace())
+      {
+         return new(SecretError.InvalidArgument("Key name must not be empty."));
+      }
+
       if (destination.Length < KeyMaterial.KeySizeBytes)
       {
          return new(SecretError.Create(SecretErrorCode.BufferTooSmall, "Destination buffer must be at least 32 bytes."));
@@ -215,6 +237,11 @@ public sealed class InMemoryKeyRing : IKeyRing
    /// <inheritdoc />
    public Result<KeyVersionInfo, SecretError> GetPrimaryKeyInfo(string keyName)
    {
+      if (string.IsNullOrWhiteSpace(keyName))
+      {
+         return new(SecretError.InvalidArgument("Key name must not be empty."));
+      }
+
       lock (_gate)
       {
          ThrowIfDisposed();
@@ -259,6 +286,11 @@ public sealed class InMemoryKeyRing : IKeyRing
    /// <inheritdoc />
    public bool NeedsRewrap(string keyName, uint version)
    {
+      if (string.IsNullOrWhiteSpace(keyName))
+      {
+         return false;
+      }
+
       lock (_gate)
       {
          ThrowIfDisposed();
@@ -281,7 +313,24 @@ public sealed class InMemoryKeyRing : IKeyRing
       KeyPurpose purpose,
       DateTimeOffset createdAt,
       DateTimeOffset? expiresAt)
-      => ImportKeyVersion(keyName, 1, algorithm, purpose, KeyVersionState.Active, createdAt, expiresAt, rawKeyBytes, emitAudit: true, isRotation: false);
+   {
+      if (string.IsNullOrWhiteSpace(keyName))
+      {
+         return new(SecretError.InvalidArgument("Key name must not be empty."));
+      }
+
+      if (!algorithm.IsFastDefined())
+      {
+         return new(SecretError.Create(SecretErrorCode.UnsupportedAlgorithm, "Unsupported cipher algorithm."));
+      }
+
+      if (!purpose.IsFastDefined())
+      {
+         return new(SecretError.InvalidArgument("Unsupported key purpose."));
+      }
+
+      return ImportKeyVersion(keyName, 1, algorithm, purpose, KeyVersionState.Active, createdAt, expiresAt, rawKeyBytes, emitAudit: true, isRotation: false);
+   }
 
    /// <summary>Deterministically rotates an existing key family with caller-supplied key material (used by synced cluster log replay).</summary>
    public Result<KeyVersionInfo, SecretError> RotateKeyWithMaterial(
@@ -291,9 +340,19 @@ public sealed class InMemoryKeyRing : IKeyRing
       DateTimeOffset createdAt,
       TimeSpan? lifetime)
    {
+      if (string.IsNullOrWhiteSpace(keyName))
+      {
+         return new(SecretError.InvalidArgument("Key name must not be empty."));
+      }
+
       if (rawKeyBytes.Length != KeyMaterial.KeySizeBytes)
       {
          return new(SecretError.InvalidArgument("Key material must be exactly 32 bytes."));
+      }
+
+      if (lifetime.HasValue && lifetime.Value <= TimeSpan.Zero)
+      {
+         return new(SecretError.InvalidArgument("Key lifetime must be positive when specified."));
       }
 
       lock (_gate)
@@ -306,6 +365,12 @@ public sealed class InMemoryKeyRing : IKeyRing
          }
 
          var latest = versions[^1];
+
+         if (latest.Info.Version == uint.MaxValue)
+         {
+            return new(SecretError.VersionConflict($"Key '{keyName}' has reached the maximum version limit."));
+         }
+
          var algorithm = newAlgorithm ?? latest.Info.Algorithm;
 
          if (!algorithm.IsFastDefined())
@@ -447,6 +512,7 @@ public sealed class InMemoryKeyRing : IKeyRing
       }
 
       var restored = new Dictionary<string, List<KeyRecord>>(StringComparer.Ordinal);
+      var committed = false;
 
       try
       {
@@ -454,7 +520,6 @@ public sealed class InMemoryKeyRing : IKeyRing
          {
             if (reader.BytesRemaining < 4)
             {
-               DisposeDictionary(restored);
                return new(SecretError.CorruptedData("Truncated KeyRing entry."));
             }
 
@@ -462,15 +527,26 @@ public sealed class InMemoryKeyRing : IKeyRing
 
             if (nameLength <= 0 || nameLength > reader.BytesRemaining)
             {
-               DisposeDictionary(restored);
                return new(SecretError.CorruptedData("Invalid key name length."));
             }
 
             var keyName = Encoding.UTF8.GetString(reader.ReadBytes(nameLength));
+
+            if (string.IsNullOrWhiteSpace(keyName))
+            {
+               return new(SecretError.CorruptedData("Key name in snapshot must not be empty."));
+            }
+
             var keyVersion = reader.ReadBigEndian<uint>();
             var algorithm = (CipherAlgorithm)reader.ReadByte();
             var purpose = (KeyPurpose)reader.ReadByte();
             var state = (KeyVersionState)reader.ReadByte();
+
+            if (!algorithm.IsFastDefined() || !purpose.IsFastDefined() || !state.IsFastDefined())
+            {
+               return new(SecretError.CorruptedData("KeyRing snapshot contains an invalid algorithm, purpose, or state."));
+            }
+
             var createdTicks = reader.ReadBigEndian<long>();
             var hasExpiry = reader.ReadByte() != 0;
             DateTimeOffset? expiresAt = hasExpiry ? new DateTimeOffset(reader.ReadBigEndian<long>(), TimeSpan.Zero) : null;
@@ -488,7 +564,6 @@ public sealed class InMemoryKeyRing : IKeyRing
             }
             else
             {
-               DisposeDictionary(restored);
                return new(SecretError.CorruptedData("Invalid key material length."));
             }
 
@@ -502,27 +577,44 @@ public sealed class InMemoryKeyRing : IKeyRing
 
             list.Add(new KeyRecord(info, material));
          }
+
+         if (reader.BytesRemaining != 0)
+         {
+            return new(SecretError.CorruptedData("KeyRing snapshot contains unexpected trailing bytes."));
+         }
+
+         lock (_gate)
+         {
+            ThrowIfDisposed();
+
+            DisposeDictionary(_keys);
+            _keys.Clear();
+
+            foreach (var pair in restored)
+            {
+               _keys[pair.Key] = pair.Value;
+            }
+
+            committed = true;
+         }
+
+         return new();
+      }
+      catch (ObjectDisposedException)
+      {
+         throw;
       }
       catch
       {
-         DisposeDictionary(restored);
          return new(SecretError.CorruptedData("KeyRing snapshot failed to decode."));
       }
-
-      lock (_gate)
+      finally
       {
-         ThrowIfDisposed();
-
-         DisposeDictionary(_keys);
-         _keys.Clear();
-
-         foreach (var pair in restored)
+         if (!committed)
          {
-            _keys[pair.Key] = pair.Value;
+            DisposeDictionary(restored);
          }
       }
-
-      return new();
    }
 
    /// <summary>Clears and securely zeroes all key material held in memory.</summary>

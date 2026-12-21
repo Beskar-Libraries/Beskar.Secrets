@@ -14,6 +14,10 @@ namespace Beskar.Secrets.Contracts.Primitives;
 [JsonConverter(typeof(PinnedSecretBufferJsonConverter))]
 public sealed unsafe class PinnedSecretBuffer : IDisposable
 {
+   private static readonly Lock PageLockGate = new();
+   private static readonly Dictionary<nuint, int> LockedPageRefCounts = [];
+
+   private readonly Lock _gate = new();
    private byte* _pointer;
    private int _length;
    private bool _isOsLocked;
@@ -57,12 +61,20 @@ public sealed unsafe class PinnedSecretBuffer : IDisposable
    {
       var buffer = Allocate(source.Length, attemptOsLock);
 
-      if (!source.IsEmpty)
+      try
       {
-         source.CopyTo(buffer.AsMutableSpan());
-      }
+         if (!source.IsEmpty)
+         {
+            source.CopyTo(buffer.AsMutableSpan());
+         }
 
-      return buffer;
+         return buffer;
+      }
+      catch
+      {
+         buffer.Dispose();
+         throw;
+      }
    }
 
    /// <summary>Allocates an unmanaged buffer populated with cryptographically strong random bytes.</summary>
@@ -71,8 +83,17 @@ public sealed unsafe class PinnedSecretBuffer : IDisposable
       ArgumentOutOfRangeException.ThrowIfNegativeOrZero(byteLength);
 
       var buffer = Allocate(byteLength, attemptOsLock);
-      RandomNumberGenerator.Fill(buffer.AsMutableSpan());
-      return buffer;
+
+      try
+      {
+         RandomNumberGenerator.Fill(buffer.AsMutableSpan());
+         return buffer;
+      }
+      catch
+      {
+         buffer.Dispose();
+         throw;
+      }
    }
 
    /// <summary>Allocates a zero-initialized unmanaged buffer of <paramref name="length"/> bytes and attempts OS memory locking.</summary>
@@ -86,30 +107,57 @@ public sealed unsafe class PinnedSecretBuffer : IDisposable
       }
 
       var ptr = (byte*)NativeMemory.AllocZeroed((nuint)length);
-      var locked = attemptOsLock && TryLockMemory(ptr, (nuint)length);
+      var locked = false;
 
-      return new PinnedSecretBuffer(ptr, length, locked);
+      try
+      {
+         locked = attemptOsLock && TryLockMemory(ptr, (nuint)length);
+         return new PinnedSecretBuffer(ptr, length, locked);
+      }
+      catch
+      {
+         if (locked)
+         {
+            TryUnlockMemory(ptr, (nuint)length);
+         }
+
+         NativeMemory.Free(ptr);
+         throw;
+      }
    }
 
    /// <summary>Returns a read-only span over the unmanaged secret bytes.</summary>
    public ReadOnlySpan<byte> AsSpan()
    {
       ThrowIfDisposed();
-      return _pointer == null ? [] : new ReadOnlySpan<byte>(_pointer, _length);
+
+      var ptr = _pointer;
+      var len = _length;
+
+      ThrowIfDisposed();
+      return ptr == null ? [] : new ReadOnlySpan<byte>(ptr, len);
    }
 
    /// <summary>Returns a mutable span over the unmanaged secret bytes.</summary>
    public Span<byte> AsMutableSpan()
    {
       ThrowIfDisposed();
-      return _pointer == null ? [] : new Span<byte>(_pointer, _length);
+
+      var ptr = _pointer;
+      var len = _length;
+
+      ThrowIfDisposed();
+      return ptr == null ? [] : new Span<byte>(ptr, len);
    }
 
    /// <summary>Performs a constant-time equality check against another byte span.</summary>
    public bool FixedTimeEquals(ReadOnlySpan<byte> other)
    {
-      ThrowIfDisposed();
-      return CryptographicOperations.FixedTimeEquals(AsSpan(), other);
+      lock (_gate)
+      {
+         ThrowIfDisposed();
+         return CryptographicOperations.FixedTimeEquals(_pointer == null ? [] : new ReadOnlySpan<byte>(_pointer, _length), other);
+      }
    }
 
    /// <inheritdoc />
@@ -135,13 +183,20 @@ public sealed unsafe class PinnedSecretBuffer : IDisposable
          return;
       }
 
-      var ptr = _pointer;
-      var len = _length;
-      var wasLocked = _isOsLocked;
+      byte* ptr;
+      int len;
+      bool wasLocked;
 
-      _pointer = null;
-      _length = 0;
-      _isOsLocked = false;
+      lock (_gate)
+      {
+         ptr = _pointer;
+         len = _length;
+         wasLocked = _isOsLocked;
+
+         _pointer = null;
+         _length = 0;
+         _isOsLocked = false;
+      }
 
       if (ptr != null)
       {
@@ -166,6 +221,106 @@ public sealed unsafe class PinnedSecretBuffer : IDisposable
 
    private static bool TryLockMemory(void* address, nuint size)
    {
+      if (size == 0 || (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS()))
+      {
+         return false;
+      }
+
+      var pageSize = (nuint)Environment.SystemPageSize;
+      var pageMask = ~(pageSize - 1);
+      var firstPage = (nuint)address & pageMask;
+      var lastPage = ((nuint)address + size - 1) & pageMask;
+
+      lock (PageLockGate)
+      {
+         var currentPage = firstPage;
+
+         while (true)
+         {
+            if (LockedPageRefCounts.TryGetValue(currentPage, out var count))
+            {
+               LockedPageRefCounts[currentPage] = count + 1;
+            }
+            else if (TryOsLockPage((void*)currentPage, pageSize))
+            {
+               LockedPageRefCounts[currentPage] = 1;
+            }
+            else
+            {
+               RollbackLockedPagesLocked(firstPage, currentPage, pageSize);
+               return false;
+            }
+
+            if (currentPage == lastPage)
+            {
+               return true;
+            }
+
+            currentPage += pageSize;
+         }
+      }
+   }
+
+   private static void TryUnlockMemory(void* address, nuint size)
+   {
+      if (size == 0)
+      {
+         return;
+      }
+
+      var pageSize = (nuint)Environment.SystemPageSize;
+      var pageMask = ~(pageSize - 1);
+      var firstPage = (nuint)address & pageMask;
+      var lastPage = ((nuint)address + size - 1) & pageMask;
+
+      lock (PageLockGate)
+      {
+         var currentPage = firstPage;
+
+         while (true)
+         {
+            DecrementPageLockLocked(currentPage, pageSize);
+
+            if (currentPage == lastPage)
+            {
+               break;
+            }
+
+            currentPage += pageSize;
+         }
+      }
+   }
+
+   private static void RollbackLockedPagesLocked(nuint firstPage, nuint failedPage, nuint pageSize)
+   {
+      var page = firstPage;
+
+      while (page < failedPage)
+      {
+         DecrementPageLockLocked(page, pageSize);
+         page += pageSize;
+      }
+   }
+
+   private static void DecrementPageLockLocked(nuint page, nuint pageSize)
+   {
+      if (!LockedPageRefCounts.TryGetValue(page, out var count))
+      {
+         return;
+      }
+
+      if (count > 1)
+      {
+         LockedPageRefCounts[page] = count - 1;
+         return;
+      }
+
+      LockedPageRefCounts.Remove(page);
+      TryOsUnlockPage((void*)page, pageSize);
+   }
+
+   private static bool TryOsLockPage(void* address, nuint size)
+   {
       try
       {
          if (OperatingSystem.IsWindows())
@@ -180,13 +335,12 @@ public sealed unsafe class PinnedSecretBuffer : IDisposable
       }
       catch
       {
-         // ignored
       }
 
       return false;
    }
 
-   private static void TryUnlockMemory(void* address, nuint size)
+   private static void TryOsUnlockPage(void* address, nuint size)
    {
       try
       {

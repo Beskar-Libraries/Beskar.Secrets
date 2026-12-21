@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Beskar.Secrets.Contracts.Primitives;
 using TUnit.Assertions;
@@ -169,4 +170,91 @@ public sealed class PinnedSecretBufferTests
       await Assert.That(() => _ = buffer.AsMutableSpan().Length).Throws<ObjectDisposedException>();
       await Assert.That(() => buffer.FixedTimeEquals([1, 2, 3])).Throws<ObjectDisposedException>();
    }
+
+   [Test]
+   public async Task DisposingCoLocatedBufferPreservesOsPageLockForRemainingBuffers()
+   {
+      if (!OperatingSystem.IsWindows())
+      {
+         return;
+      }
+
+      var pageSize = (nuint)Environment.SystemPageSize;
+      var held = new List<PinnedSecretBuffer>();
+      PinnedSecretBuffer? first = null;
+      PinnedSecretBuffer? second = null;
+
+      try
+      {
+         var byPage = new Dictionary<nuint, PinnedSecretBuffer>();
+
+         for (var i = 0; i < 64; i++)
+         {
+            var candidate = PinnedSecretBuffer.CreateRandom(32, attemptOsLock: true);
+            held.Add(candidate);
+
+            if (!candidate.IsOsLocked)
+            {
+               return;
+            }
+
+            var page = GetBufferPageAddress(candidate, pageSize);
+
+            if (byPage.TryGetValue(page, out var existing))
+            {
+               first = existing;
+               second = candidate;
+               break;
+            }
+
+            byPage[page] = candidate;
+         }
+
+         await Assert.That(first).IsNotNull();
+         await Assert.That(second).IsNotNull();
+
+         first!.Dispose();
+
+         var stillLocked = ProbeAndRestoreWindowsPageLock(second!);
+         await Assert.That(stillLocked).IsTrue();
+      }
+      finally
+      {
+         for (var i = 0; i < held.Count; i++)
+         {
+            held[i].Dispose();
+         }
+      }
+   }
+
+   private static unsafe nuint GetBufferPageAddress(PinnedSecretBuffer buffer, nuint pageSize)
+   {
+      fixed (byte* ptr = buffer.AsSpan())
+      {
+         return (nuint)ptr & ~(pageSize - 1);
+      }
+   }
+
+   private static unsafe bool ProbeAndRestoreWindowsPageLock(PinnedSecretBuffer buffer)
+   {
+      fixed (byte* ptr = buffer.AsSpan())
+      {
+         var unlocked = VirtualUnlock(ptr, (nuint)buffer.Length);
+
+         if (unlocked)
+         {
+            _ = VirtualLock(ptr, (nuint)buffer.Length);
+         }
+
+         return unlocked;
+      }
+   }
+
+   [DllImport("kernel32.dll", SetLastError = true)]
+   [return: MarshalAs(UnmanagedType.Bool)]
+   private static extern unsafe bool VirtualLock(void* lpAddress, nuint dwSize);
+
+   [DllImport("kernel32.dll", SetLastError = true)]
+   [return: MarshalAs(UnmanagedType.Bool)]
+   private static extern unsafe bool VirtualUnlock(void* lpAddress, nuint dwSize);
 }

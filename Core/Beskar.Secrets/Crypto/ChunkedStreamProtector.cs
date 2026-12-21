@@ -91,6 +91,7 @@ public sealed class ChunkedStreamProtector
          var keyNameBytes = Encoding.UTF8.GetBytes(keyName);
          var wrapResult = WrapStreamDek(
             keyInfo.Algorithm,
+            chunkSize,
             kekOwner.Span,
             baseNonceOwner.Span,
             kekNonceOwner.Span,
@@ -205,102 +206,110 @@ public sealed class ChunkedStreamProtector
 
       using var kekOwner = new MemoryOwner<byte>(AeadCipher.KeySizeBytes, clearArray: true);
       using var dekOwner = new MemoryOwner<byte>(AeadCipher.KeySizeBytes, clearArray: true);
-      using var frameHeaderOwner = new MemoryOwner<byte>(21, clearArray: false);
-      using var cipherBuffer = new MemoryOwner<byte>(chunkSize, clearArray: false);
-      using var plainBuffer = new MemoryOwner<byte>(chunkSize, clearArray: true);
 
       try
       {
          var baseNonce = prefixOwner.Span.Slice(10, AeadCipher.NonceSizeBytes);
-         var unwrapResult = UnwrapStreamDek(algorithm, baseNonce, tailOwner.Span, keyNameLength, kekOwner.Span, dekOwner.Span);
+         var unwrapResult = UnwrapStreamDek(algorithm, chunkSize, baseNonce, tailOwner.Span, keyNameLength, kekOwner.Span, dekOwner.Span);
 
          if (unwrapResult.Failed)
          {
             return unwrapResult;
          }
 
-         ulong chunkIndex = 0;
+         using var frameHeaderOwner = new MemoryOwner<byte>(21, clearArray: false);
+         using var cipherBuffer = new MemoryOwner<byte>(chunkSize, clearArray: false);
+         using var plainBuffer = new MemoryOwner<byte>(chunkSize, clearArray: true);
 
-         while (true)
+         try
          {
-            var frameRead = await ReadFullChunkAsync(ciphertext, frameHeaderOwner.Memory, ct).ConfigureAwait(false);
+            ulong chunkIndex = 0;
 
-            if (frameRead < 21)
+            while (true)
             {
-               return new(SecretError.AuthenticationFailed("Encrypted stream was truncated before final chunk."));
-            }
+               var frameRead = await ReadFullChunkAsync(ciphertext, frameHeaderOwner.Memory, ct).ConfigureAwait(false);
 
-            var isFinalByte = frameHeaderOwner.Span[0];
-
-            if (isFinalByte is not (0 or 1))
-            {
-               return new(SecretError.CorruptedData("Invalid chunk finality marker."));
-            }
-
-            var isFinal = isFinalByte == 1;
-            var chunkLength = BinaryPrimitives.ReadInt32BigEndian(frameHeaderOwner.Span[1..5]);
-
-            if (chunkLength < 0 || chunkLength > chunkSize)
-            {
-               return new(SecretError.CorruptedData("Chunk length exceeds negotiated chunk size."));
-            }
-
-            if (chunkLength > 0)
-            {
-               var payloadRead = await ReadFullChunkAsync(ciphertext, cipherBuffer.Memory[..chunkLength], ct).ConfigureAwait(false);
-
-               if (payloadRead < chunkLength)
+               if (frameRead < 21)
                {
-                  return new(SecretError.AuthenticationFailed("Encrypted chunk payload was truncated."));
-               }
-            }
-
-            var decResult = DecryptChunkFrame(
-               algorithm,
-               dekOwner.Span,
-               prefixOwner.Span.Slice(10, AeadCipher.NonceSizeBytes),
-               chunkIndex,
-               isFinal,
-               frameHeaderOwner.Span.Slice(5, AeadCipher.TagSizeBytes),
-               cipherBuffer.Span[..chunkLength],
-               plainBuffer.Span[..chunkLength],
-               associatedData.Span);
-
-            if (decResult.Failed)
-            {
-               return decResult;
-            }
-
-            if (chunkLength > 0)
-            {
-               await destination.WriteAsync(plainBuffer.Memory[..chunkLength], ct).ConfigureAwait(false);
-            }
-
-            if (isFinal)
-            {
-               var trailingByte = await ciphertext.ReadAsync(frameHeaderOwner.Memory[..1], ct).ConfigureAwait(false);
-
-               if (trailingByte != 0)
-               {
-                  return new(SecretError.AuthenticationFailed("Unexpected trailing data after final authenticated chunk."));
+                  return new(SecretError.AuthenticationFailed("Encrypted stream was truncated before final chunk."));
                }
 
-               return new();
-            }
+               var isFinalByte = frameHeaderOwner.Span[0];
 
-            chunkIndex++;
+               if (isFinalByte is not (0 or 1))
+               {
+                  return new(SecretError.CorruptedData("Invalid chunk finality marker."));
+               }
+
+               var isFinal = isFinalByte == 1;
+               var chunkLength = BinaryPrimitives.ReadInt32BigEndian(frameHeaderOwner.Span[1..5]);
+
+               if (chunkLength < 0 || chunkLength > chunkSize)
+               {
+                  return new(SecretError.CorruptedData("Chunk length exceeds negotiated chunk size."));
+               }
+
+               if (chunkLength > 0)
+               {
+                  var payloadRead = await ReadFullChunkAsync(ciphertext, cipherBuffer.Memory[..chunkLength], ct).ConfigureAwait(false);
+
+                  if (payloadRead < chunkLength)
+                  {
+                     return new(SecretError.AuthenticationFailed("Encrypted chunk payload was truncated."));
+                  }
+               }
+
+               var decResult = DecryptChunkFrame(
+                  algorithm,
+                  dekOwner.Span,
+                  prefixOwner.Span.Slice(10, AeadCipher.NonceSizeBytes),
+                  chunkIndex,
+                  isFinal,
+                  frameHeaderOwner.Span.Slice(5, AeadCipher.TagSizeBytes),
+                  cipherBuffer.Span[..chunkLength],
+                  plainBuffer.Span[..chunkLength],
+                  associatedData.Span);
+
+               if (decResult.Failed)
+               {
+                  return decResult;
+               }
+
+               if (chunkLength > 0)
+               {
+                  await destination.WriteAsync(plainBuffer.Memory[..chunkLength], ct).ConfigureAwait(false);
+               }
+
+               if (isFinal)
+               {
+                  var trailingByte = await ciphertext.ReadAsync(frameHeaderOwner.Memory[..1], ct).ConfigureAwait(false);
+
+                  if (trailingByte != 0)
+                  {
+                     return new(SecretError.AuthenticationFailed("Unexpected trailing data after final authenticated chunk."));
+                  }
+
+                  return new();
+               }
+
+               chunkIndex++;
+            }
+         }
+         finally
+         {
+            CryptographicOperations.ZeroMemory(plainBuffer.Span);
          }
       }
       finally
       {
          CryptographicOperations.ZeroMemory(kekOwner.Span);
          CryptographicOperations.ZeroMemory(dekOwner.Span);
-         CryptographicOperations.ZeroMemory(plainBuffer.Span);
       }
    }
 
    private VoidResult<SecretError> UnwrapStreamDek(
       CipherAlgorithm algorithm,
+      int chunkSize,
       ReadOnlySpan<byte> baseNonce,
       ReadOnlySpan<byte> tailSpan,
       int keyNameLength,
@@ -322,9 +331,14 @@ public sealed class ChunkedStreamProtector
          return new(keyResult.Error);
       }
 
+      if (keyResult.Success.Algorithm != algorithm)
+      {
+         return new(SecretError.AuthenticationFailed("Stream cipher algorithm does not match the referenced key version."));
+      }
+
       var aadLength = BuildStreamKekAadLength(keyNameBytes.Length);
       Span<byte> kekAad = aadLength <= 256 ? stackalloc byte[aadLength] : new byte[aadLength];
-      WriteStreamKekAad(kekAad, algorithm, keyNameBytes, keyVersion);
+      WriteStreamKekAad(kekAad, algorithm, chunkSize, keyNameBytes, keyVersion);
 
       Span<byte> wrapKey = stackalloc byte[AeadCipher.KeySizeBytes];
 
@@ -341,6 +355,7 @@ public sealed class ChunkedStreamProtector
 
    private static VoidResult<SecretError> WrapStreamDek(
       CipherAlgorithm algorithm,
+      int chunkSize,
       ReadOnlySpan<byte> kek,
       ReadOnlySpan<byte> baseNonce,
       ReadOnlySpan<byte> kekNonce,
@@ -352,7 +367,7 @@ public sealed class ChunkedStreamProtector
    {
       var aadLength = BuildStreamKekAadLength(keyNameBytes.Length);
       Span<byte> kekAad = aadLength <= 256 ? stackalloc byte[aadLength] : new byte[aadLength];
-      WriteStreamKekAad(kekAad, algorithm, keyNameBytes, keyVersion);
+      WriteStreamKekAad(kekAad, algorithm, chunkSize, keyNameBytes, keyVersion);
 
       Span<byte> wrapKey = stackalloc byte[AeadCipher.KeySizeBytes];
 
@@ -367,19 +382,21 @@ public sealed class ChunkedStreamProtector
       }
    }
 
-   private static int BuildStreamKekAadLength(int keyNameBytesLength) => 4 + 1 + 1 + keyNameBytesLength + 4 + 4;
+   private static int BuildStreamKekAadLength(int keyNameBytesLength) => 4 + 1 + 1 + 4 + keyNameBytesLength + 4 + 4;
 
    private static void WriteStreamKekAad(
       Span<byte> destination,
       CipherAlgorithm algorithm,
+      int chunkSize,
       ReadOnlySpan<byte> keyNameBytes,
       uint keyVersion)
    {
       BinaryPrimitives.WriteUInt32BigEndian(destination[0..4], StreamMagic);
       destination[4] = StreamFormatVersion;
       destination[5] = (byte)algorithm;
-      keyNameBytes.CopyTo(destination.Slice(6, keyNameBytes.Length));
-      var offset = 6 + keyNameBytes.Length;
+      BinaryPrimitives.WriteInt32BigEndian(destination[6..10], chunkSize);
+      keyNameBytes.CopyTo(destination.Slice(10, keyNameBytes.Length));
+      var offset = 10 + keyNameBytes.Length;
       BinaryPrimitives.WriteUInt32BigEndian(destination.Slice(offset, 4), keyVersion);
       offset += 4;
       destination[offset] = (byte)'s';

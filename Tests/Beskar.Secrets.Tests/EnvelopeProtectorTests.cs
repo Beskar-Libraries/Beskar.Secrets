@@ -199,4 +199,30 @@ public sealed class EnvelopeProtectorTests
       using var historical = protector.DecryptToLease(envelope).Success!;
       await Assert.That(historical.ExposeUtf8String()).IsEqualTo("secret-body");
    }
+
+   [Test]
+   public async Task GetEnvelopeLengthRejectsIntegerOverflowAndRewrapHandlesOverlappingBuffers()
+   {
+      await Assert.That(() => EnvelopeProtector.GetEnvelopeLength("orders", int.MaxValue - 10)).Throws<OverflowException>();
+
+      using var ring = new InMemoryKeyRing();
+      ring.CreateKey("orders", CipherAlgorithm.Aes256Gcm);
+
+      var protector = new EnvelopeProtector(ring);
+      var plaintext = Encoding.UTF8.GetBytes("overlapping-rewrap-verification-payload");
+      var aad = "overlap:aad"u8.ToArray();
+      var envLen = EnvelopeProtector.GetEnvelopeLength("orders", plaintext.Length);
+
+      var shiftedForward = new byte[envLen + 8];
+      var encRes = protector.Encrypt("orders", plaintext, shiftedForward.AsSpan(0, envLen), aad);
+      await Assert.That(encRes.IsSuccess).IsTrue();
+
+      ring.RotateKey("orders", CipherAlgorithm.ChaCha20Poly1305);
+
+      var rewrapRes = protector.Rewrap(shiftedForward.AsSpan(0, envLen), shiftedForward.AsSpan(4, envLen));
+      await Assert.That(rewrapRes.IsSuccess).IsTrue();
+
+      using var decrypted = protector.DecryptToLease(shiftedForward.AsSpan(4, envLen), aad).Success!;
+      await Assert.That(decrypted.AsSpan().SequenceEqual(plaintext)).IsTrue();
+   }
 }

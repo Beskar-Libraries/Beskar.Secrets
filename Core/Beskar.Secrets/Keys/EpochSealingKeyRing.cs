@@ -100,6 +100,12 @@ public sealed class EpochSealingKeyRing : IDisposable
                $"Sealing epoch {epoch.ToString(CultureInfo.InvariantCulture)} is not registered."));
          }
 
+         if (epoch < _currentEpoch)
+         {
+            return new(SecretError.OperationGuarded(
+               $"Refusing to downgrade active sealing epoch from {_currentEpoch.ToString(CultureInfo.InvariantCulture)} to {epoch.ToString(CultureInfo.InvariantCulture)}."));
+         }
+
          _currentEpoch = epoch;
          return new();
       }

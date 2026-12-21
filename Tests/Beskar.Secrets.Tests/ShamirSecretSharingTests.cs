@@ -106,7 +106,7 @@ public sealed class ShamirSecretSharingTests
    [Arguments(11, SecretErrorCode.CorruptedData)]
    [Arguments(15, SecretErrorCode.AuthenticationFailed)]
    [Arguments(40, SecretErrorCode.AuthenticationFailed)]
-   [Arguments(50, SecretErrorCode.InvalidUnsealKey)]
+   [Arguments(82, SecretErrorCode.InvalidUnsealKey)]
    public async Task TamperedShareHeaderPayloadOrChecksumFailsClosed(int byteOffset, SecretErrorCode expectedError)
    {
       var secret = new byte[32];
@@ -190,6 +190,73 @@ public sealed class ShamirSecretSharingTests
          }
 
          foreach (var share in setDifferentParams)
+         {
+            share.Dispose();
+         }
+      }
+   }
+
+   [Test]
+   public async Task SingleShareDoesNotExposeSecretDigestAndIndependentSplitsAreUnlinkable()
+   {
+      var secret = "operator-passphrase-2026"u8.ToArray();
+      var rawDigest = SHA256.HashData(secret);
+
+      var setA = ShamirSecretSharing.Split(secret, 5, 3).Success!;
+      var setB = ShamirSecretSharing.Split(secret, 5, 3).Success!;
+
+      try
+      {
+         var shareA = setA[0].AsSpan().ToArray();
+         var shareB = setB[0].AsSpan().ToArray();
+
+         await Assert.That(shareA.AsSpan().IndexOf(rawDigest)).IsEqualTo(-1);
+         await Assert.That(shareB.AsSpan().IndexOf(rawDigest)).IsEqualTo(-1);
+         await Assert.That(shareA.AsSpan()[^32..].SequenceEqual(shareB.AsSpan()[^32..])).IsFalse();
+      }
+      finally
+      {
+         foreach (var share in setA)
+         {
+            share.Dispose();
+         }
+
+         foreach (var share in setB)
+         {
+            share.Dispose();
+         }
+      }
+   }
+
+   [Test]
+   public async Task CombineValidatesExtraSharesBeyondThresholdAndInspectShareRejectsOutOfRangeIndex()
+   {
+      var secret = new byte[32];
+      RandomNumberGenerator.Fill(secret);
+      var shares = ShamirSecretSharing.Split(secret, 5, 3).Success!;
+
+      try
+      {
+         var withTrailingNull = ShamirSecretSharing.Combine([shares[0], shares[1], shares[2], null!]);
+         await Assert.That(withTrailingNull.Failed).IsTrue();
+         await Assert.That(withTrailingNull.Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+
+         var tamperedExtra = shares[3].AsSpan().ToArray();
+         tamperedExtra[14] ^= 0x55;
+         using var tamperedLease = SecretLease.CopyFrom(tamperedExtra);
+
+         var withTamperedExtra = ShamirSecretSharing.Combine([shares[0], shares[1], shares[2], tamperedLease]);
+         await Assert.That(withTamperedExtra.Failed).IsTrue();
+
+         var outOfRangeIndex = shares[0].AsSpan().ToArray();
+         outOfRangeIndex[5] = 6;
+         var inspected = ShamirSecretSharing.InspectShare(outOfRangeIndex);
+         await Assert.That(inspected.Failed).IsTrue();
+         await Assert.That(inspected.Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+      }
+      finally
+      {
+         foreach (var share in shares)
          {
             share.Dispose();
          }

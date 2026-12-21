@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using Beskar.Secrets.Contracts.Enums;
@@ -220,5 +221,28 @@ public sealed class ChunkedStreamProtectorTests
       streamV1.Position = 0;
       var afterRevoke = await protector.DecryptAsync(streamV1, new MemoryStream());
       await Assert.That(afterRevoke.Error.Code).IsEqualTo(SecretErrorCode.KeyRevoked);
+   }
+
+   [Test]
+   public async Task TamperingChunkSizeHeaderWithinValidBoundsFailsAuthentication()
+   {
+      using var ring = new InMemoryKeyRing();
+      ring.CreateKey("backup", CipherAlgorithm.Aes256Gcm);
+
+      var protector = new ChunkedStreamProtector(ring);
+      var payload = Encoding.UTF8.GetBytes("stream-chunk-size-integrity-check");
+
+      using var encrypted = new MemoryStream();
+      var encResult = await protector.EncryptAsync("backup", new MemoryStream(payload), encrypted, chunkSize: 1024);
+      await Assert.That(encResult.IsSuccess).IsTrue();
+
+      var tampered = encrypted.ToArray();
+      BinaryPrimitives.WriteInt32BigEndian(tampered.AsSpan(6, 4), 16 * 1024 * 1024);
+
+      using var output = new MemoryStream();
+      var decResult = await protector.DecryptAsync(new MemoryStream(tampered), output);
+
+      await Assert.That(decResult.Failed).IsTrue();
+      await Assert.That(decResult.Error.Code).IsEqualTo(SecretErrorCode.AuthenticationFailed);
    }
 }

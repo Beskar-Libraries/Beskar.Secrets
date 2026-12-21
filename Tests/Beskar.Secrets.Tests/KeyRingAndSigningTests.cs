@@ -262,4 +262,106 @@ public sealed class KeyRingAndSigningTests
       await Assert.That(ring.VerifyData("jwt", payload, sigV1).Error.Code).IsEqualTo(SecretErrorCode.KeyRevoked);
       await Assert.That(ring.ExportPublicKeys("jwt").Count).IsEqualTo(1);
    }
+
+   [Test]
+   public async Task InMemoryKeyRingRejectsNullNamesNonPositiveLifetimesAndInvalidSnapshotEnums()
+   {
+      using var ring = new InMemoryKeyRing();
+      var buf = new byte[32];
+
+      await Assert.That(ring.ExportPrimaryKey(null!, KeyPurpose.EnvelopeEncryption, buf).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+      await Assert.That(ring.GetPrimaryKeyInfo(null!).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+      await Assert.That(ring.NeedsRewrap(null!, 1)).IsFalse();
+      await Assert.That(ring.CreateKey("zero-ttl", lifetime: TimeSpan.Zero).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+      await Assert.That(ring.CreateKey("neg-ttl", lifetime: TimeSpan.FromSeconds(-5)).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+
+      ring.CreateKey("k1");
+      await Assert.That(ring.RotateKey("k1", lifetime: TimeSpan.Zero).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+
+      using var snap = ring.ExportBinarySnapshot();
+
+      var badAlg = snap.AsSpan().ToArray();
+      badAlg[19] = 250;
+      await Assert.That(ring.RestoreBinarySnapshot(badAlg).Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+
+      var badPurpose = snap.AsSpan().ToArray();
+      badPurpose[20] = 250;
+      await Assert.That(ring.RestoreBinarySnapshot(badPurpose).Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+
+      var badState = snap.AsSpan().ToArray();
+      badState[21] = 250;
+      await Assert.That(ring.RestoreBinarySnapshot(badState).Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+
+      var trailing = new byte[snap.Length + 1];
+      snap.AsSpan().CopyTo(trailing);
+      trailing[^1] = 0x7F;
+      await Assert.That(ring.RestoreBinarySnapshot(trailing).Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+   }
+
+   [Test]
+   public async Task AsymmetricSigningKeyRingProtectsExportedPublicKeyBytesAndAuditsVerificationFailures()
+   {
+      var clock = new FakeTimeProvider(new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero));
+      var audit = new RecordingAuditSink();
+      using var ring = new AsymmetricSigningKeyRing(clock, audit);
+
+      var created = ring.CreateKey("jwt").Success;
+      var originalSpki = created.SubjectPublicKeyInfo.ToArray();
+      created.SubjectPublicKeyInfo[0] ^= 0xFF;
+
+      var exported = ring.ExportPublicKeys("jwt");
+      await Assert.That(exported[0].SubjectPublicKeyInfo.SequenceEqual(originalSpki)).IsTrue();
+
+      exported[0].SubjectPublicKeyInfo[0] ^= 0xFF;
+      var exportedAgain = ring.ExportPublicKeys("jwt");
+      await Assert.That(exportedAgain[0].SubjectPublicKeyInfo.SequenceEqual(originalSpki)).IsTrue();
+
+      var sig = ring.SignData("jwt", "hello"u8).Success!;
+      sig[^1] ^= 0x01;
+      var verify = ring.VerifyData("jwt", "hello"u8, sig);
+
+      await Assert.That(verify.Error.Code).IsEqualTo(SecretErrorCode.AuthenticationFailed);
+      await Assert.That(audit.Snapshot().Any(e => e.Action == SecretAuditAction.AccessDenied && !e.Succeeded)).IsTrue();
+   }
+
+   [Test]
+   public async Task MacProtectorDomainSeparatesKeyNameAndContextBoundaries()
+   {
+      var sharedKey = new byte[32];
+      RandomNumberGenerator.Fill(sharedKey);
+      var now = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero);
+
+      using var ring = new InMemoryKeyRing();
+      await Assert.That(ring.CreateKeyDeterministic("a", sharedKey, CipherAlgorithm.Aes256Gcm, KeyPurpose.SymmetricSigning, now, null).IsSuccess).IsTrue();
+      await Assert.That(ring.CreateKeyDeterministic("a\0\0\0\x01x", sharedKey, CipherAlgorithm.Aes256Gcm, KeyPurpose.SymmetricSigning, now, null).IsSuccess).IsTrue();
+
+      var mac = new MacProtector(ring);
+      var payload = "domain-separation-payload"u8.ToArray();
+      var contextA = "x\0\0\0\x01"u8.ToArray();
+      var tokenA = new byte[MacProtector.TokenLengthBytes];
+      var tokenB = new byte[MacProtector.TokenLengthBytes];
+
+      await Assert.That(mac.Sign("a", payload, tokenA, contextA).IsSuccess).IsTrue();
+      await Assert.That(mac.Sign("a\0\0\0\x01x", payload, tokenB, default).IsSuccess).IsTrue();
+      await Assert.That(tokenA.SequenceEqual(tokenB)).IsFalse();
+      await Assert.That(mac.Verify("a\0\0\0\x01x", payload, tokenA, default).Error.Code).IsEqualTo(SecretErrorCode.AuthenticationFailed);
+   }
+
+   [Test]
+   public async Task EpochSealingKeyRingRefusesBackwardsEpochDowngrade()
+   {
+      var k1 = new byte[32];
+      var k2 = new byte[32];
+      RandomNumberGenerator.Fill(k1);
+      RandomNumberGenerator.Fill(k2);
+
+      using var ring = new EpochSealingKeyRing(k1, 1);
+      await Assert.That(ring.RegisterEpoch(2, k2, promoteToCurrent: true).IsSuccess).IsTrue();
+      await Assert.That(ring.CurrentEpoch).IsEqualTo(2u);
+
+      var downgrade = ring.PromoteEpoch(1);
+      await Assert.That(downgrade.Failed).IsTrue();
+      await Assert.That(downgrade.Error.Code).IsEqualTo(SecretErrorCode.OperationGuarded);
+      await Assert.That(ring.CurrentEpoch).IsEqualTo(2u);
+   }
 }

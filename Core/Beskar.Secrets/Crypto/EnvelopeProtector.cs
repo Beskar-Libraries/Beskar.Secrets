@@ -65,7 +65,7 @@ public sealed class EnvelopeProtector
       ArgumentOutOfRangeException.ThrowIfNegative(plaintextLength);
 
       var keyNameBytes = Encoding.UTF8.GetByteCount(keyName);
-      return PrefixBeforeKeyNameBytes + keyNameBytes + FixedTailHeaderBytes + plaintextLength;
+      return checked(PrefixBeforeKeyNameBytes + keyNameBytes + FixedTailHeaderBytes + plaintextLength);
    }
 
    /// <summary>
@@ -90,7 +90,16 @@ public sealed class EnvelopeProtector
          return new(SecretError.InvalidArgument("Key name exceeds maximum wire length."));
       }
 
-      var requiredLength = PrefixBeforeKeyNameBytes + keyNameByteCount + FixedTailHeaderBytes + plaintext.Length;
+      int requiredLength;
+
+      try
+      {
+         requiredLength = checked(PrefixBeforeKeyNameBytes + keyNameByteCount + FixedTailHeaderBytes + plaintext.Length);
+      }
+      catch (OverflowException)
+      {
+         return new(SecretError.InvalidArgument("Envelope byte length exceeds maximum buffer size."));
+      }
 
       if (destination.Length < requiredLength)
       {
@@ -282,6 +291,14 @@ public sealed class EnvelopeProtector
             return new(keyResult.Error);
          }
 
+         if (keyResult.Success.Algorithm != kekAlgorithm)
+         {
+            SecretMetrics.RecordDecryption(payloadAlgorithm.ToFastString(), succeeded: false);
+            SecretMetrics.RecordAuthFailure("kek_alg_mismatch");
+            EmitAudit(SecretAuditAction.AccessDenied, keyResult.Success.KeyName, keyVersion, succeeded: false, SecretErrorCode.AuthenticationFailed);
+            return new(SecretError.AuthenticationFailed("Envelope KEK algorithm does not match the referenced key version."));
+         }
+
          var resolvedKeyName = keyResult.Success.KeyName;
          var kekAadLength = BuildKekAadLength(keyNameBytes.Length);
          Span<byte> kekAad = kekAadLength <= 256 ? stackalloc byte[kekAadLength] : new byte[kekAadLength];
@@ -431,6 +448,13 @@ public sealed class EnvelopeProtector
             return new(oldKeyResult.Error);
          }
 
+         if (oldKeyResult.Success.Algorithm != oldKekAlgorithm)
+         {
+            SecretMetrics.RecordRewrap(succeeded: false);
+            SecretMetrics.RecordAuthFailure("rewrap_alg_mismatch");
+            return new(SecretError.AuthenticationFailed("Envelope KEK algorithm does not match the referenced key version."));
+         }
+
          var newKeyResult = _keyRing.ExportPrimaryKey(keyName, KeyPurpose.EnvelopeEncryption, newRootKek);
 
          if (newKeyResult.Failed)
@@ -472,21 +496,29 @@ public sealed class EnvelopeProtector
             return new(wrapResult.Error);
          }
 
+         Span<byte> savedPayloadNonce = stackalloc byte[AeadCipher.NonceSizeBytes];
+         Span<byte> savedPayloadTag = stackalloc byte[AeadCipher.TagSizeBytes];
+         Span<byte> savedKeyNameBytes = keyNameBytes.Length <= 256 ? stackalloc byte[keyNameBytes.Length] : new byte[keyNameBytes.Length];
+
+         payloadNonce.CopyTo(savedPayloadNonce);
+         payloadTag.CopyTo(savedPayloadTag);
+         keyNameBytes.CopyTo(savedKeyNameBytes);
+
+         ciphertext.CopyTo(destination.Slice(headerLength, ciphertext.Length));
+
          WriteEnvelopeHeader(
             destination[..headerLength],
             newKeyInfo.Algorithm,
             payloadAlgorithm,
-            keyNameBytes,
+            savedKeyNameBytes,
             newKeyInfo.Version,
             newWrapSalt,
             newKekNonce,
             newWrappedDek,
             newDekTag,
-            payloadNonce,
-            payloadTag,
+            savedPayloadNonce,
+            savedPayloadTag,
             ciphertext.Length);
-
-         ciphertext.CopyTo(destination.Slice(headerLength, ciphertext.Length));
 
          SecretMetrics.RecordRewrap(succeeded: true);
          EmitAudit(SecretAuditAction.EnvelopeRewrapped, keyName, newKeyInfo.Version, succeeded: true);
