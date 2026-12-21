@@ -492,14 +492,30 @@ public sealed class RelationalSecretBackingStore : ISecretBackingStore
          }
       }
 
+      uint maxLogEpoch = 0;
+
+      await using (var logEpochCmd = connection.CreateCommand())
+      {
+         logEpochCmd.Transaction = transaction;
+         logEpochCmd.CommandText = "SELECT COALESCE(MAX(epoch), 0) FROM beskar_secret_log;";
+         var value = await logEpochCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+
+         if (value is not null and not DBNull)
+         {
+            maxLogEpoch = checked((uint)Convert.ToInt64(value, CultureInfo.InvariantCulture));
+         }
+      }
+
+      var minAllowedEpoch = Math.Max(existingEpoch, maxLogEpoch);
+
+      if (minAllowedEpoch > 0 && epoch < minAllowedEpoch)
+      {
+         return new(SecretError.OperationGuarded(
+            $"Refusing to downgrade snapshot sealing epoch from {minAllowedEpoch.ToString(CultureInfo.InvariantCulture)} to {epoch.ToString(CultureInfo.InvariantCulture)}."));
+      }
+
       if (existingRevision.HasValue)
       {
-         if (epoch < existingEpoch)
-         {
-            return new(SecretError.OperationGuarded(
-               $"Refusing to downgrade snapshot sealing epoch from {existingEpoch.ToString(CultureInfo.InvariantCulture)} to {epoch.ToString(CultureInfo.InvariantCulture)}."));
-         }
-
          if (snapshotRevision < existingRevision.Value)
          {
             return new(SecretError.VersionConflict(
@@ -576,6 +592,12 @@ public sealed class RelationalSecretBackingStore : ISecretBackingStore
 
       if (advancesHeadVersion)
       {
+         if (currentHead == uint.MaxValue)
+         {
+            return new(SecretError.VersionConflict(
+               $"Target '{targetName}' has reached the maximum version limit."));
+         }
+
          var expectedNext = currentHead + 1;
 
          if (recordVersion != expectedNext)
@@ -731,6 +753,7 @@ public sealed class RelationalSecretBackingStore : ISecretBackingStore
       }
       catch
       {
+         // ignored
       }
    }
 
@@ -742,6 +765,7 @@ public sealed class RelationalSecretBackingStore : ISecretBackingStore
       }
       catch
       {
+         // ignored
       }
    }
 

@@ -187,6 +187,110 @@ public sealed class BeskarSecretsConfigurationProviderTests
       }
    }
 
+   [Test]
+   public async Task ConfigurationProviderHydratesOnSealedFileVaultUnsealAndPurgesPlaintextOnSeal()
+   {
+      var vaultPath = Path.Combine(Path.GetTempPath(), $"beskar_cfg_seal_{Guid.NewGuid():N}.bskv");
+
+      try
+      {
+         using (var initVault = new SealedFileVault(new SealedFileVaultOptions { FilePath = vaultPath, PassphraseIterations = 10_000 }))
+         {
+            await Assert.That(initVault.InitializeWithPassphrase("strong-passphrase").IsSuccess).IsTrue();
+            await Assert.That((await initVault.SetUtf8Async("db/password", "TOP_SECRET_DB_PASS")).IsSuccess).IsTrue();
+         }
+
+         using var vault = new SealedFileVault(new SealedFileVaultOptions { FilePath = vaultPath, PassphraseIterations = 10_000 });
+         var config = new ConfigurationBuilder()
+            .AddBeskarSecrets(vault, reloadOnChange: true)
+            .Build();
+
+         try
+         {
+            await Assert.That(config["db:password"]).IsNull();
+
+            await Assert.That(vault.UnsealWithPassphrase("strong-passphrase").IsSuccess).IsTrue();
+            await Assert.That(config["db:password"]).IsEqualTo("TOP_SECRET_DB_PASS");
+
+            vault.Seal();
+            await Assert.That(config["db:password"]).IsNull();
+
+            await Assert.That(vault.UnsealWithPassphrase("strong-passphrase").IsSuccess).IsTrue();
+            await Assert.That(config["db:password"]).IsEqualTo("TOP_SECRET_DB_PASS");
+         }
+         finally
+         {
+            (config as IDisposable)?.Dispose();
+         }
+      }
+      finally
+      {
+         if (File.Exists(vaultPath))
+         {
+            File.Delete(vaultPath);
+         }
+
+         if (File.Exists(vaultPath + ".bak"))
+         {
+            File.Delete(vaultPath + ".bak");
+         }
+      }
+   }
+
+   [Test]
+   public async Task ConfigurationProviderRetainsActiveSecretWhenHistoricalVersionIsDestroyed()
+   {
+      using var vault = new InMemorySecretVault();
+      await vault.SetUtf8Async("payments/stripe", "v1_old");
+      await vault.SetUtf8Async("payments/stripe", "v2_active");
+
+      var config = new ConfigurationBuilder()
+         .AddBeskarSecrets(vault, reloadOnChange: true)
+         .Build();
+
+      try
+      {
+         await Assert.That(config["payments:stripe"]).IsEqualTo("v2_active");
+
+         await Assert.That((await vault.DestroyAsync("payments/stripe", version: 1)).IsSuccess).IsTrue();
+         await Assert.That(config["payments:stripe"]).IsEqualTo("v2_active");
+
+         await Assert.That((await vault.DestroyAsync("payments/stripe", version: 2)).IsSuccess).IsTrue();
+         await Assert.That(config["payments:stripe"]).IsNull();
+      }
+      finally
+      {
+         (config as IDisposable)?.Dispose();
+      }
+   }
+
+   [Test]
+   public async Task ConfigurationProviderRetainsSurvivingSecretWhenCaseCollidingSecretIsDeleted()
+   {
+      using var vault = new InMemorySecretVault();
+      await vault.SetUtf8Async("svc/token", "lower_val");
+      await vault.SetUtf8Async("svc/TOKEN", "upper_val");
+
+      var config = new ConfigurationBuilder()
+         .AddBeskarSecrets(vault, prefix: "svc/", stripPrefix: true, reloadOnChange: true)
+         .Build();
+
+      try
+      {
+         await Assert.That(config["token"]).IsNotNull();
+
+         await Assert.That((await vault.DeleteAsync("svc/TOKEN")).IsSuccess).IsTrue();
+         await Assert.That(config["token"]).IsEqualTo("lower_val");
+
+         await Assert.That((await vault.DeleteAsync("svc/token")).IsSuccess).IsTrue();
+         await Assert.That(config["token"]).IsNull();
+      }
+      finally
+      {
+         (config as IDisposable)?.Dispose();
+      }
+   }
+
    private sealed class CountingVaultProxy : ISecretVault
    {
       private readonly ISecretVault _inner;

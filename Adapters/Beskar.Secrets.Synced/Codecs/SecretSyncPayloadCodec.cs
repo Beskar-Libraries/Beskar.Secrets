@@ -43,7 +43,16 @@ public static class SecretSyncPayloadCodec
       ArgumentNullException.ThrowIfNull(sealingKeys);
       ArgumentException.ThrowIfNullOrWhiteSpace(secretName);
 
-      var plainSize = 1 + 8 + 1 + (expiresAt.HasValue ? 8 : 0) + 4 + 4 + 4 + secretValue.Length;
+      int plainSize;
+
+      try
+      {
+         plainSize = checked(1 + 8 + 1 + (expiresAt.HasValue ? 8 : 0) + 4 + 4 + 4 + secretValue.Length);
+      }
+      catch (OverflowException)
+      {
+         return new(SecretError.InvalidArgument("Secret payload size exceeds maximum buffer length."));
+      }
 
       if (tags is not null)
       {
@@ -54,7 +63,14 @@ public static class SecretSyncPayloadCodec
                return new(SecretError.InvalidArgument("Secret tag keys and values must not be null."));
             }
 
-            plainSize = checked(plainSize + 4 + Encoding.UTF8.GetByteCount(pair.Key) + 4 + Encoding.UTF8.GetByteCount(pair.Value));
+            try
+            {
+               plainSize = checked(plainSize + 4 + Encoding.UTF8.GetByteCount(pair.Key) + 4 + Encoding.UTF8.GetByteCount(pair.Value));
+            }
+            catch (OverflowException)
+            {
+               return new(SecretError.InvalidArgument("Secret metadata size exceeds maximum buffer length."));
+            }
          }
       }
 
@@ -227,6 +243,11 @@ public static class SecretSyncPayloadCodec
       if (rawKeyMaterial.Length != AeadCipher.KeySizeBytes)
       {
          return new(SecretError.InvalidArgument("Key material must be exactly 32 bytes."));
+      }
+
+      if (lifetime.HasValue && (lifetime.Value <= TimeSpan.Zero || createdAt > DateTimeOffset.MaxValue - lifetime.Value))
+      {
+         return new(SecretError.InvalidArgument("Key lifetime must be positive and within the valid timestamp range."));
       }
 
       var plainSize = 1 + 1 + (newAlgorithm.HasValue ? 1 : 0) + 8 + 1 + (lifetime.HasValue ? 8 : 0) + AeadCipher.KeySizeBytes;
@@ -436,7 +457,18 @@ public static class SecretSyncPayloadCodec
          WriteSnapshotAad(aad, algorithm, epoch, snapshotRevision);
          KeyDerivation.DeriveSubkey(sealingKey, salt, aad, snapshotKey);
 
-         var frame = new byte[FrameHeaderLength + plaintextSnapshot.Length];
+         int frameLength;
+
+         try
+         {
+            frameLength = checked(FrameHeaderLength + plaintextSnapshot.Length);
+         }
+         catch (OverflowException)
+         {
+            return new(SecretError.InvalidArgument("Snapshot size exceeds maximum frame length."));
+         }
+
+         var frame = new byte[frameLength];
          var ciphertextSlice = frame.AsSpan(FrameHeaderLength, plaintextSnapshot.Length);
          var encResult = AeadCipher.Encrypt(algorithm, snapshotKey, nonce, plaintextSnapshot, ciphertextSlice, tag, aad);
 
@@ -601,7 +633,18 @@ public static class SecretSyncPayloadCodec
          WriteRowAad(aadOwner.Span, algorithm, epoch, entityKind, targetName, version);
          KeyDerivation.DeriveSubkey(sealingKey, salt, aadOwner.Span, rowKey);
 
-         var frame = new byte[FrameHeaderLength + plaintext.Length];
+         int frameLength;
+
+         try
+         {
+            frameLength = checked(FrameHeaderLength + plaintext.Length);
+         }
+         catch (OverflowException)
+         {
+            return new(SecretError.InvalidArgument("Row payload size exceeds maximum frame length."));
+         }
+
+         var frame = new byte[frameLength];
          var ciphertextSlice = frame.AsSpan(FrameHeaderLength, plaintext.Length);
          var encResult = AeadCipher.Encrypt(algorithm, rowKey, nonce, plaintext, ciphertextSlice, tag, aadOwner.Span);
 

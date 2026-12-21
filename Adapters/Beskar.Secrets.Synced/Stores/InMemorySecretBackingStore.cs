@@ -53,6 +53,12 @@ public sealed class InMemorySecretBackingStore : ISecretBackingStore
 
          if (advancesHeadVersion)
          {
+            if (currentHead == uint.MaxValue)
+            {
+               return ValueTask.FromResult<Result<long, SecretError>>(new(SecretError.VersionConflict(
+                  $"Target '{targetName}' has reached the maximum version limit.")));
+            }
+
             var expectedNext = currentHead + 1;
 
             if (recordVersion != expectedNext)
@@ -139,14 +145,27 @@ public sealed class InMemorySecretBackingStore : ISecretBackingStore
 
       lock (_gate)
       {
+         uint maxLogEpoch = 0;
+
+         for (var i = 0; i < _log.Count; i++)
+         {
+            if (_log[i].Epoch > maxLogEpoch)
+            {
+               maxLogEpoch = _log[i].Epoch;
+            }
+         }
+
+         var existingEpoch = _latestSnapshot.HasValue ? _latestSnapshot.Value.Epoch : 0u;
+         var minAllowedEpoch = Math.Max(existingEpoch, maxLogEpoch);
+
+         if (minAllowedEpoch > 0 && epoch < minAllowedEpoch)
+         {
+            return ValueTask.FromResult<VoidResult<SecretError>>(new(SecretError.OperationGuarded(
+               $"Refusing to downgrade snapshot sealing epoch from {minAllowedEpoch.ToString(CultureInfo.InvariantCulture)} to {epoch.ToString(CultureInfo.InvariantCulture)}.")));
+         }
+
          if (_latestSnapshot is { } existing)
          {
-            if (epoch < existing.Epoch)
-            {
-               return ValueTask.FromResult<VoidResult<SecretError>>(new(SecretError.OperationGuarded(
-                  $"Refusing to downgrade snapshot sealing epoch from {existing.Epoch.ToString(CultureInfo.InvariantCulture)} to {epoch.ToString(CultureInfo.InvariantCulture)}.")));
-            }
-
             if (snapshotRevision < existing.SnapshotRevision)
             {
                return ValueTask.FromResult<VoidResult<SecretError>>(new(SecretError.VersionConflict(

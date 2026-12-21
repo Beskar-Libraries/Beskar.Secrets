@@ -154,6 +154,7 @@ public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable,
          }
          catch
          {
+            // ignored
          }
       }
    }
@@ -251,6 +252,8 @@ public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable,
    {
       var priorityOpen = true;
       var routineOpen = true;
+      Task<bool>? waitPriority = null;
+      Task<bool>? waitRoutine = null;
 
       while (priorityOpen || routineOpen)
       {
@@ -273,29 +276,81 @@ public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable,
             continue;
          }
 
-         if (priorityOpen && routineOpen)
+         if (waitPriority is { IsCompleted: true })
          {
-            var waitPriority = _priorityChannel.Reader.WaitToReadAsync(CancellationToken.None).AsTask();
-            var waitRoutine = _channel.Reader.WaitToReadAsync(CancellationToken.None).AsTask();
-            await Task.WhenAny(waitPriority, waitRoutine).ConfigureAwait(false);
-
             if (waitPriority.IsCompletedSuccessfully && !waitPriority.Result)
             {
                priorityOpen = false;
             }
 
+            waitPriority = null;
+         }
+
+         if (waitRoutine is { IsCompleted: true })
+         {
             if (waitRoutine.IsCompletedSuccessfully && !waitRoutine.Result)
             {
                routineOpen = false;
             }
+
+            waitRoutine = null;
+         }
+
+         if (!priorityOpen && !routineOpen)
+         {
+            break;
+         }
+
+         if (priorityOpen && routineOpen)
+         {
+            waitPriority ??= _priorityChannel.Reader.WaitToReadAsync(CancellationToken.None).AsTask();
+            waitRoutine ??= _channel.Reader.WaitToReadAsync(CancellationToken.None).AsTask();
+
+            await Task.WhenAny(waitPriority, waitRoutine).ConfigureAwait(false);
+
+            if (waitPriority.IsCompleted)
+            {
+               if (waitPriority.IsCompletedSuccessfully && !waitPriority.Result)
+               {
+                  priorityOpen = false;
+               }
+
+               waitPriority = null;
+            }
+
+            if (waitRoutine.IsCompleted)
+            {
+               if (waitRoutine.IsCompletedSuccessfully && !waitRoutine.Result)
+               {
+                  routineOpen = false;
+               }
+
+               waitRoutine = null;
+            }
          }
          else if (priorityOpen)
          {
-            priorityOpen = await _priorityChannel.Reader.WaitToReadAsync(CancellationToken.None).ConfigureAwait(false);
+            if (waitPriority is not null)
+            {
+               priorityOpen = await waitPriority.ConfigureAwait(false);
+               waitPriority = null;
+            }
+            else
+            {
+               priorityOpen = await _priorityChannel.Reader.WaitToReadAsync(CancellationToken.None).ConfigureAwait(false);
+            }
          }
          else
          {
-            routineOpen = await _channel.Reader.WaitToReadAsync(CancellationToken.None).ConfigureAwait(false);
+            if (waitRoutine is not null)
+            {
+               routineOpen = await waitRoutine.ConfigureAwait(false);
+               waitRoutine = null;
+            }
+            else
+            {
+               routineOpen = await _channel.Reader.WaitToReadAsync(CancellationToken.None).ConfigureAwait(false);
+            }
          }
       }
    }
@@ -343,6 +398,7 @@ public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable,
          }
          catch
          {
+            // ignored
          }
       }
    }

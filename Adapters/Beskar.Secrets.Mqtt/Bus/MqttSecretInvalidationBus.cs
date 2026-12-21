@@ -5,6 +5,7 @@ using Beskar.Mqtt.Common.Builders.Publishing;
 using Beskar.Mqtt.Common.Builders.Subscribing;
 using Beskar.Mqtt.Common.Interfaces;
 using Beskar.Mqtt.Protocol.Collections;
+using Beskar.Mqtt.Protocol.Enums;
 using Beskar.Secrets.Contracts.Primitives;
 using Beskar.Secrets.Diagnostics;
 using Beskar.Secrets.Mqtt.Options;
@@ -24,6 +25,7 @@ namespace Beskar.Secrets.Mqtt.Bus;
 public sealed class MqttSecretInvalidationBus : ISecretInvalidationBus
 {
    private const int MinHmacKeyLengthBytes = 16;
+   private const int MaxNotificationPayloadBytes = 19 + ushort.MaxValue + ushort.MaxValue;
 
    private readonly IMqttClient _client;
    private readonly MqttSecretInvalidationBusOptions _options;
@@ -59,6 +61,11 @@ public sealed class MqttSecretInvalidationBus : ISecretInvalidationBus
          throw new ArgumentException("MQTT invalidation topic must not contain wildcard characters ('+', '#') or NUL bytes.", nameof(options));
       }
 
+      if (_options.QualityOfService is not (QualityOfServiceType.AtMostOnce or QualityOfServiceType.AtLeastOnce or QualityOfServiceType.ExactlyOnce))
+      {
+         throw new ArgumentOutOfRangeException(nameof(options), "Unsupported MQTT quality of service level.");
+      }
+
       if (_options.HmacKey.HasValue)
       {
          if (_options.HmacKey.Value.Length < MinHmacKeyLengthBytes)
@@ -76,7 +83,9 @@ public sealed class MqttSecretInvalidationBus : ISecretInvalidationBus
       }
 
       _topicUtf8 = Encoding.UTF8.GetBytes(_options.Topic);
-      _signatureHeaderUtf8 = Encoding.UTF8.GetBytes(_options.SignatureHeaderName);
+      _signatureHeaderUtf8 = string.IsNullOrEmpty(_options.SignatureHeaderName)
+         ? []
+         : Encoding.UTF8.GetBytes(_options.SignatureHeaderName);
    }
 
    /// <summary>Gets the MQTT topic used by this invalidation bus.</summary>
@@ -145,6 +154,13 @@ public sealed class MqttSecretInvalidationBus : ISecretInvalidationBus
          }
 
          var payloadSpan = ctx.Message.Payload.Span;
+
+         if (payloadSpan.Length > MaxNotificationPayloadBytes)
+         {
+            Interlocked.Increment(ref _totalRejected);
+            SecretMetrics.RecordAuthFailure("mqtt_invalidation_oversized");
+            return;
+         }
 
          if (!VerifySignatureIfConfigured(ctx.Message.UserProperties, payloadSpan))
          {

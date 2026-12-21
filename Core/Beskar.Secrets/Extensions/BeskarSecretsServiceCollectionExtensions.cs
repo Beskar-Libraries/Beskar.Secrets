@@ -30,18 +30,31 @@ public static class BeskarSecretsServiceCollectionExtensions
          ArgumentNullException.ThrowIfNull(vault);
          ArgumentNullException.ThrowIfNull(keyRing);
 
-         var resolvedAudit = auditSink ?? NullSecretAuditSink.Instance;
-         var resolvedTime = timeProvider ?? TimeProvider.System;
+         if (auditSink is not null)
+         {
+            services.Replace(ServiceDescriptor.Singleton(auditSink));
+         }
+         else
+         {
+            services.TryAddSingleton<ISecretAuditSink>(NullSecretAuditSink.Instance);
+         }
 
-         services.TryAddSingleton(resolvedAudit);
-         services.TryAddSingleton(resolvedTime);
+         if (timeProvider is not null)
+         {
+            services.Replace(ServiceDescriptor.Singleton(timeProvider));
+         }
+         else
+         {
+            services.TryAddSingleton(TimeProvider.System);
+         }
+
          services.AddSingleton(vault);
          services.AddSingleton(keyRing);
 
          services.AddSingleton(sp => new EnvelopeProtector(
             sp.GetRequiredService<IKeyRing>(),
-            sp.GetService<TimeProvider>() ?? resolvedTime,
-            sp.GetService<ISecretAuditSink>() ?? resolvedAudit));
+            timeProvider ?? sp.GetService<TimeProvider>() ?? TimeProvider.System,
+            auditSink ?? sp.GetService<ISecretAuditSink>() ?? NullSecretAuditSink.Instance));
 
          services.AddSingleton(sp => new ChunkedStreamProtector(sp.GetRequiredService<IKeyRing>()));
          services.AddSingleton(sp => new MacProtector(sp.GetRequiredService<IKeyRing>()));

@@ -9,11 +9,14 @@ namespace Beskar.Secrets.AspNetCore.Configuration;
 /// Live-reloading <see cref="ConfigurationProvider"/> backed by any <see cref="ISecretVault"/>.
 /// Translates slash-delimited vault paths (<c>"payments/stripe"</c>) into <see cref="ConfigurationPath.KeyDelimiter"/>
 /// keys (<c>"payments:stripe"</c>) and triggers <see cref="ConfigurationProvider.OnReload"/> when secrets rotate.
+/// Secrets with a <see cref="SecretPutOptions.TimeToLive"/> are refreshed on vault mutation or reload events
+/// and are not proactively evicted by a background timer when their TTL passively elapses.
 /// </summary>
 public sealed class BeskarSecretsConfigurationProvider : ConfigurationProvider, ISecretChangeObserver, IDisposable
 {
    private readonly BeskarSecretsConfigurationSource _source;
    private readonly Lock _loadGate = new();
+   private readonly Dictionary<string, HashSet<string>> _activeSecretsByConfigKey = new(StringComparer.OrdinalIgnoreCase);
    private readonly IDisposable? _subscription;
    private int _disposed;
 
@@ -38,6 +41,7 @@ public sealed class BeskarSecretsConfigurationProvider : ConfigurationProvider, 
          }
 
          var nextData = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+         _activeSecretsByConfigKey.Clear();
          var listResult = _source.Vault.ListNamesAsync(_source.Prefix).GetAwaiter().GetResult();
 
          if (listResult.IsSuccess)
@@ -66,6 +70,7 @@ public sealed class BeskarSecretsConfigurationProvider : ConfigurationProvider, 
                if (!string.IsNullOrEmpty(configKey))
                {
                   nextData[configKey] = entry.Lease.ExposeUtf8String();
+                  TrackActiveSecretLocked(configKey, name);
                }
             }
          }
@@ -105,9 +110,9 @@ public sealed class BeskarSecretsConfigurationProvider : ConfigurationProvider, 
 
          var nextData = new Dictionary<string, string?>(Data, StringComparer.OrdinalIgnoreCase);
 
-         if (changeEvent.Kind is SecretChangeKind.SoftDeleted or SecretChangeKind.Destroyed)
+         if (changeEvent.Kind == SecretChangeKind.SoftDeleted)
          {
-            nextData.Remove(configKey);
+            RemoveOrRestoreCollidingSecretLocked(nextData, configKey, changeEvent.SecretName);
             Data = nextData;
             updated = true;
          }
@@ -119,10 +124,11 @@ public sealed class BeskarSecretsConfigurationProvider : ConfigurationProvider, 
             {
                using var entry = readResult.Success!;
                nextData[configKey] = entry.Lease.ExposeUtf8String();
+               TrackActiveSecretLocked(configKey, changeEvent.SecretName);
             }
             else
             {
-               nextData.Remove(configKey);
+               RemoveOrRestoreCollidingSecretLocked(nextData, configKey, changeEvent.SecretName);
             }
 
             Data = nextData;
@@ -148,8 +154,68 @@ public sealed class BeskarSecretsConfigurationProvider : ConfigurationProvider, 
 
       lock (_loadGate)
       {
+         _activeSecretsByConfigKey.Clear();
          Data = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
       }
+   }
+
+   private void TrackActiveSecretLocked(string configKey, string secretName)
+   {
+      if (!_activeSecretsByConfigKey.TryGetValue(configKey, out var names))
+      {
+         names = new HashSet<string>(StringComparer.Ordinal);
+         _activeSecretsByConfigKey[configKey] = names;
+      }
+
+      names.Add(secretName);
+   }
+
+   private void RemoveOrRestoreCollidingSecretLocked(
+      Dictionary<string, string?> nextData,
+      string configKey,
+      string removedSecretName)
+   {
+      if (_activeSecretsByConfigKey.TryGetValue(configKey, out var names))
+      {
+         names.Remove(removedSecretName);
+
+         if (names.Count > 0)
+         {
+            List<string>? staleNames = null;
+
+            foreach (var candidate in names)
+            {
+               var candidateRead = _source.Vault.GetAsync(candidate).GetAwaiter().GetResult();
+
+               if (candidateRead.IsSuccess)
+               {
+                  using var entry = candidateRead.Success!;
+                  nextData[configKey] = entry.Lease.ExposeUtf8String();
+
+                  if (staleNames is not null)
+                  {
+                     for (var i = 0; i < staleNames.Count; i++)
+                     {
+                        names.Remove(staleNames[i]);
+                     }
+                  }
+
+                  return;
+               }
+
+               staleNames ??= [];
+               staleNames.Add(candidate);
+            }
+
+            _activeSecretsByConfigKey.Remove(configKey);
+         }
+         else
+         {
+            _activeSecretsByConfigKey.Remove(configKey);
+         }
+      }
+
+      nextData.Remove(configKey);
    }
 
    private static bool MatchesPrefix(string secretName, string? prefix)

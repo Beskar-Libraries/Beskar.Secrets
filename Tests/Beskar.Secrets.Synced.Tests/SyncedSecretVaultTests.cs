@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Security.Cryptography;
 using Beskar.Memory.Results;
 using Beskar.Secrets.Contracts.Enums;
+using Beskar.Secrets.Contracts.Interfaces;
 using Beskar.Secrets.Contracts.Models;
 using Beskar.Secrets.Contracts.Primitives;
 using Beskar.Secrets.Crypto;
@@ -37,6 +38,12 @@ public sealed class SyncedSecretVaultTests
       await Assert.That(() => new SyncedSecretVault(store, epochs, options: new SyncedSecretVaultOptions { SyncBatchSize = 0 })).Throws<ArgumentOutOfRangeException>();
       await Assert.That(() => new SyncedSecretVault(store, epochs, options: new SyncedSecretVaultOptions { MaxConcurrentWriteRetries = 0 })).Throws<ArgumentOutOfRangeException>();
       await Assert.That(() => new SyncedSecretVault(store, epochs, options: new SyncedSecretVaultOptions { SealingAlgorithm = (CipherAlgorithm)99 })).Throws<ArgumentOutOfRangeException>();
+      await Assert.That(() => new SyncedSecretVault(store, epochs, options: new SyncedSecretVaultOptions { NodeId = "   " })).Throws<ArgumentException>();
+      await Assert.That(() => new SyncedSecretVault(store, epochs, options: new SyncedSecretVaultOptions { NodeId = new string('n', ushort.MaxValue + 1) })).Throws<ArgumentOutOfRangeException>();
+      await Assert.That(() => new SyncedSecretVault(store, epochs, options: new SyncedSecretVaultOptions { TimeProvider = null! })).Throws<ArgumentNullException>();
+      await Assert.That(() => new SyncedSecretVault(store, epochs, options: new SyncedSecretVaultOptions { AuditSink = null! })).Throws<ArgumentNullException>();
+      await Assert.That(() => new SyncedSecretVault(store, epochs, options: new SyncedSecretVaultOptions { FallbackSyncInterval = TimeSpan.Zero })).Throws<ArgumentOutOfRangeException>();
+      await Assert.That(() => new SyncedSecretVault(store, epochs, options: new SyncedSecretVaultOptions { FallbackSyncInterval = TimeSpan.FromSeconds(-1) })).Throws<ArgumentOutOfRangeException>();
    }
 
    [Test]
@@ -512,6 +519,391 @@ public sealed class SyncedSecretVaultTests
       {
          public void Dispose()
          {
+         }
+      }
+   }
+
+   [Test]
+   public async Task DatabaseReplayOfOldPutSecretRowIsRejectedAndCannotRollBackActiveSecret()
+   {
+      var key = new byte[32];
+      RandomNumberGenerator.Fill(key);
+      using var epochs1 = new EpochSealingKeyRing(key, 1);
+      using var epochs2 = new EpochSealingKeyRing(key, 1);
+      var store = new InMemorySecretBackingStore();
+
+      await using var writer = new SyncedSecretVault(store, epochs1);
+      await using var reader = new SyncedSecretVault(store, epochs2);
+      await writer.StartAsync();
+      await reader.StartAsync();
+
+      await Assert.That((await writer.SetUtf8Async("db/pass", "OLD_COMPROMISED")).IsSuccess).IsTrue();
+      await Assert.That((await writer.SetUtf8Async("db/pass", "NEW_SECURE")).IsSuccess).IsTrue();
+      await Assert.That((await reader.SyncAsync()).IsSuccess).IsTrue();
+
+      var changes = await store.ReadChangesSinceAsync(0, 10);
+      var v1Row = changes[0];
+
+      var replayedAppend = await store.AppendMutationAsync(
+         v1Row.EntityKind,
+         v1Row.TargetName,
+         v1Row.Version,
+         v1Row.Epoch,
+         v1Row.CreatedAtUtcTicks,
+         v1Row.EncryptedPayload,
+         advancesHeadVersion: false,
+         expectedHeadVersion: null);
+      await Assert.That(replayedAppend.IsSuccess).IsTrue();
+
+      var syncResult = await reader.SyncAsync();
+      await Assert.That(syncResult.Failed).IsTrue();
+      await Assert.That(syncResult.Error.Code).IsEqualTo(SecretErrorCode.AuthenticationFailed);
+
+      using var current = (await reader.GetAsync("db/pass")).Success!;
+      await Assert.That(current.Metadata.Version).IsEqualTo(2u);
+      await Assert.That(current.Lease.ExposeUtf8String()).IsEqualTo("NEW_SECURE");
+   }
+
+   [Test]
+   public async Task DatabaseReplayOfRevokedRotateKeyRowIsRejectedAndCannotResurrectKey()
+   {
+      var key = new byte[32];
+      RandomNumberGenerator.Fill(key);
+      using var epochs1 = new EpochSealingKeyRing(key, 1);
+      using var epochs2 = new EpochSealingKeyRing(key, 1);
+      var store = new InMemorySecretBackingStore();
+
+      await using var writer = new SyncedSecretVault(store, epochs1);
+      await using var reader = new SyncedSecretVault(store, epochs2);
+      await writer.StartAsync();
+      await reader.StartAsync();
+
+      await Assert.That((await writer.CreateKeyAsync("orders")).IsSuccess).IsTrue();
+      await Assert.That((await writer.RotateKeyAsync("orders")).IsSuccess).IsTrue();
+      await Assert.That((await writer.RotateKeyAsync("orders")).IsSuccess).IsTrue();
+      await Assert.That((await writer.RevokeKeyAsync("orders", 2)).IsSuccess).IsTrue();
+      await Assert.That((await reader.SyncAsync()).IsSuccess).IsTrue();
+
+      var changes = await store.ReadChangesSinceAsync(0, 10);
+      var v2RotateRow = changes[1];
+
+      var replay = await store.AppendMutationAsync(
+         v2RotateRow.EntityKind,
+         v2RotateRow.TargetName,
+         v2RotateRow.Version,
+         v2RotateRow.Epoch,
+         v2RotateRow.CreatedAtUtcTicks,
+         v2RotateRow.EncryptedPayload,
+         advancesHeadVersion: false,
+         expectedHeadVersion: null);
+      await Assert.That(replay.IsSuccess).IsTrue();
+
+      var syncResult = await reader.SyncAsync();
+      await Assert.That(syncResult.Failed).IsTrue();
+      await Assert.That(syncResult.Error.Code).IsEqualTo(SecretErrorCode.AuthenticationFailed);
+
+      var primary = reader.KeyRing.GetPrimaryKeyInfo("orders");
+      await Assert.That(primary.IsSuccess).IsTrue();
+      await Assert.That(primary.Success.Version).IsEqualTo(3u);
+   }
+
+   [Test]
+   public async Task DatabaseReplayOfUndeleteSecretRowIsRejected()
+   {
+      var key = new byte[32];
+      RandomNumberGenerator.Fill(key);
+      using var epochs1 = new EpochSealingKeyRing(key, 1);
+      using var epochs2 = new EpochSealingKeyRing(key, 1);
+      var store = new InMemorySecretBackingStore();
+
+      await using var writer = new SyncedSecretVault(store, epochs1);
+      await using var reader = new SyncedSecretVault(store, epochs2);
+      await writer.StartAsync();
+      await reader.StartAsync();
+
+      await Assert.That((await writer.SetUtf8Async("api/key", "secret-1")).IsSuccess).IsTrue();
+      await Assert.That((await writer.DeleteAsync("api/key")).IsSuccess).IsTrue();
+      await Assert.That((await writer.UndeleteAsync("api/key")).IsSuccess).IsTrue();
+      await Assert.That((await writer.DeleteAsync("api/key")).IsSuccess).IsTrue();
+      await Assert.That((await reader.SyncAsync()).IsSuccess).IsTrue();
+
+      var changes = await store.ReadChangesSinceAsync(0, 10);
+      var undeleteRow = changes[2];
+
+      var replay = await store.AppendMutationAsync(
+         undeleteRow.EntityKind,
+         undeleteRow.TargetName,
+         undeleteRow.Version,
+         undeleteRow.Epoch,
+         undeleteRow.CreatedAtUtcTicks,
+         undeleteRow.EncryptedPayload,
+         advancesHeadVersion: false,
+         expectedHeadVersion: null);
+      await Assert.That(replay.IsSuccess).IsTrue();
+
+      var syncResult = await reader.SyncAsync();
+      await Assert.That(syncResult.Failed).IsTrue();
+      await Assert.That(syncResult.Error.Code).IsEqualTo(SecretErrorCode.AuthenticationFailed);
+      await Assert.That((await reader.GetAsync("api/key")).Error.Code).IsEqualTo(SecretErrorCode.NotFound);
+   }
+
+   [Test]
+   public async Task RotateKeyAndSetWithOverflowingDurationFailWithoutCommittingPoisonPill()
+   {
+      var key = new byte[32];
+      RandomNumberGenerator.Fill(key);
+      using var epochs = new EpochSealingKeyRing(key, 1);
+      var store = new InMemorySecretBackingStore();
+
+      await using var vault = new SyncedSecretVault(store, epochs);
+      await vault.StartAsync();
+
+      var setOverflow = await vault.SetUtf8Async("s1", "val", new SecretPutOptions { TimeToLive = TimeSpan.MaxValue });
+      await Assert.That(setOverflow.Failed).IsTrue();
+      await Assert.That(setOverflow.Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+
+      var createOverflow = await vault.CreateKeyAsync("k1", lifetime: TimeSpan.MaxValue);
+      await Assert.That(createOverflow.Failed).IsTrue();
+      await Assert.That(createOverflow.Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+
+      await Assert.That((await vault.CreateKeyAsync("k1")).IsSuccess).IsTrue();
+      var rotateOverflow = await vault.RotateKeyAsync("k1", lifetime: TimeSpan.MaxValue);
+      await Assert.That(rotateOverflow.Failed).IsTrue();
+      await Assert.That(rotateOverflow.Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+
+      await Assert.That((await vault.SyncAsync()).IsSuccess).IsTrue();
+      await Assert.That((await vault.RotateKeyAsync("k1", lifetime: TimeSpan.FromHours(1))).IsSuccess).IsTrue();
+   }
+
+   [Test]
+   public async Task CompactionRejectsPhaseOneEpochDowngradeOnInMemoryAndSqliteStores()
+   {
+      var k1 = new byte[32];
+      var k2 = new byte[32];
+      RandomNumberGenerator.Fill(k1);
+      RandomNumberGenerator.Fill(k2);
+
+      var memStore = new InMemorySecretBackingStore();
+      await AssertPhaseOneEpochDowngradeRejectedAsync(memStore, k1, k2);
+
+      var dbPath = Path.Combine(Path.GetTempPath(), $"beskar_phase1_{Guid.NewGuid():N}.db");
+
+      try
+      {
+         var sqliteStore = new RelationalSecretBackingStore(
+            () => new SqliteConnection($"Data Source={dbPath}"),
+            SecretSqlDialect.Sqlite);
+         await AssertPhaseOneEpochDowngradeRejectedAsync(sqliteStore, k1, k2);
+      }
+      finally
+      {
+         SqliteConnection.ClearAllPools();
+
+         if (File.Exists(dbPath))
+         {
+            File.Delete(dbPath);
+         }
+      }
+   }
+
+   [Test]
+   public async Task WritePublishesInvalidationEvenWhenPostCommitSyncFails()
+   {
+      var key = new byte[32];
+      RandomNumberGenerator.Fill(key);
+      using var epochs = new EpochSealingKeyRing(key, 1);
+      var innerStore = new InMemorySecretBackingStore();
+      var recordingBus = new RecordingInvalidationBus();
+      var postAppendStore = new FailReadAfterAppendStore(innerStore);
+
+      await using var vault = new SyncedSecretVault(postAppendStore, epochs, recordingBus);
+      await vault.StartAsync();
+
+      await Assert.That(async () => await vault.SetUtf8Async("k/fail-sync", "v1")).Throws<IOException>();
+      await Assert.That(recordingBus.PublishedCount).IsEqualTo(1);
+      await Assert.That(await innerStore.GetLatestRevisionAsync()).IsEqualTo(1L);
+   }
+
+   [Test]
+   public async Task RotateKeyReturnsExactCreatedVersionWhenConcurrentRotationAlsoCommits()
+   {
+      var key = new byte[32];
+      RandomNumberGenerator.Fill(key);
+      using var epochs1 = new EpochSealingKeyRing(key, 1);
+      using var epochs2 = new EpochSealingKeyRing(key, 1);
+      var innerStore = new InMemorySecretBackingStore();
+
+      await using var peer = new SyncedSecretVault(innerStore, epochs2);
+      await peer.StartAsync();
+      await Assert.That((await peer.CreateKeyAsync("k-conc")).IsSuccess).IsTrue();
+
+      var injectedPeerRotation = false;
+      var gatedStore = new InterceptingAppendStore(innerStore);
+      await using var writer = new SyncedSecretVault(gatedStore, epochs1);
+      await writer.StartAsync();
+
+      gatedStore.OnAppend = async (advancesHead, ct) =>
+      {
+         if (advancesHead && !injectedPeerRotation)
+         {
+            injectedPeerRotation = true;
+            await peer.RotateKeyAsync("k-conc", CipherAlgorithm.ChaCha20Poly1305, ct: ct);
+         }
+      };
+
+      var writerRot = await writer.RotateKeyAsync("k-conc", CipherAlgorithm.Aes256Gcm);
+      await Assert.That(writerRot.IsSuccess).IsTrue();
+      await Assert.That(writerRot.Success.Version).IsEqualTo(3u);
+      await Assert.That(writerRot.Success.Algorithm).IsEqualTo(CipherAlgorithm.Aes256Gcm);
+   }
+
+   [Test]
+   public async Task ReentrantObserverCallingSyncAsyncDoesNotDeadlockSyncGate()
+   {
+      var key = new byte[32];
+      RandomNumberGenerator.Fill(key);
+      using var epochs1 = new EpochSealingKeyRing(key, 1);
+      using var epochs2 = new EpochSealingKeyRing(key, 1);
+      var store = new InMemorySecretBackingStore();
+
+      await using var writer = new SyncedSecretVault(store, epochs1);
+      await using var reader = new SyncedSecretVault(store, epochs2);
+      await writer.StartAsync();
+      await reader.StartAsync();
+
+      var reentrantSyncSucceeded = false;
+      var observer = new ReentrantSyncObserver(reader, () => reentrantSyncSucceeded = true);
+      using var sub = reader.Subscribe(observer);
+
+      await Assert.That((await writer.SetUtf8Async("reentrant/key", "value-1")).IsSuccess).IsTrue();
+
+      using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+      var syncResult = await reader.SyncAsync(timeoutCts.Token);
+      await Assert.That(syncResult.IsSuccess).IsTrue();
+      await Assert.That(reentrantSyncSucceeded).IsTrue();
+   }
+
+   private static async Task AssertPhaseOneEpochDowngradeRejectedAsync(
+      ISecretBackingStore store,
+      byte[] key1,
+      byte[] key2)
+   {
+      using var phase1Epochs = new EpochSealingKeyRing(key1, 1);
+      phase1Epochs.RegisterEpoch(2, key2, promoteToCurrent: false);
+
+      using var phase2Epochs = new EpochSealingKeyRing(key1, 1);
+      phase2Epochs.RegisterEpoch(2, key2, promoteToCurrent: true);
+
+      await using var phase1Node = new SyncedSecretVault(store, phase1Epochs);
+      await using var phase2Node = new SyncedSecretVault(store, phase2Epochs);
+      await phase1Node.StartAsync();
+      await phase2Node.StartAsync();
+
+      await Assert.That((await phase2Node.SetUtf8Async("secret/e2", "epoch2-value")).IsSuccess).IsTrue();
+
+      var compactResult = await phase1Node.CompactAsync();
+      await Assert.That(compactResult.Failed).IsTrue();
+      await Assert.That(compactResult.Error.Code).IsEqualTo(SecretErrorCode.OperationGuarded);
+
+      var epochs = await store.GetReferencedEpochsAsync();
+      await Assert.That(epochs.Count).IsEqualTo(1);
+      await Assert.That(epochs[0]).IsEqualTo(2u);
+   }
+
+   private sealed class RecordingInvalidationBus : ISecretInvalidationBus
+   {
+      private int _publishedCount;
+
+      public int PublishedCount => Volatile.Read(ref _publishedCount);
+
+      public ValueTask PublishAsync(SecretSyncNotification notification, CancellationToken ct = default)
+      {
+         Interlocked.Increment(ref _publishedCount);
+         return ValueTask.CompletedTask;
+      }
+
+      public ValueTask<IDisposable> SubscribeAsync(
+         Func<SecretSyncNotification, ValueTask> onNotification,
+         Func<ValueTask> onReconnected,
+         CancellationToken ct = default)
+         => ValueTask.FromResult<IDisposable>(new NoopDisposable());
+
+      public ValueTask DisposeAsync()
+         => ValueTask.CompletedTask;
+
+      private sealed class NoopDisposable : IDisposable
+      {
+         public void Dispose()
+         {
+         }
+      }
+   }
+
+   private sealed class FailReadAfterAppendStore(ISecretBackingStore inner) : ISecretBackingStore
+   {
+      private int _hasAppended;
+
+      public ValueTask EnsureInitializedAsync(CancellationToken ct = default)
+         => inner.EnsureInitializedAsync(ct);
+
+      public async ValueTask<Result<long, SecretError>> AppendMutationAsync(
+         SyncedEntityKind entityKind,
+         string targetName,
+         uint recordVersion,
+         uint epoch,
+         long createdAtUtcTicks,
+         byte[] encryptedPayload,
+         bool advancesHeadVersion,
+         uint? expectedHeadVersion,
+         CancellationToken ct = default)
+      {
+         var result = await inner.AppendMutationAsync(entityKind, targetName, recordVersion, epoch, createdAtUtcTicks, encryptedPayload, advancesHeadVersion, expectedHeadVersion, ct).ConfigureAwait(false);
+
+         if (result.IsSuccess)
+         {
+            Volatile.Write(ref _hasAppended, 1);
+         }
+
+         return result;
+      }
+
+      public ValueTask<IReadOnlyList<EncryptedBackingRecord>> ReadChangesSinceAsync(long afterRevision, int maxCount, CancellationToken ct = default)
+      {
+         if (Volatile.Read(ref _hasAppended) != 0)
+         {
+            throw new IOException("simulated post-commit read failure");
+         }
+
+         return inner.ReadChangesSinceAsync(afterRevision, maxCount, ct);
+      }
+
+      public ValueTask<long> GetLatestRevisionAsync(CancellationToken ct = default)
+         => inner.GetLatestRevisionAsync(ct);
+
+      public ValueTask<EncryptedBackingSnapshot?> ReadLatestSnapshotAsync(CancellationToken ct = default)
+         => inner.ReadLatestSnapshotAsync(ct);
+
+      public ValueTask<VoidResult<SecretError>> SaveSnapshotAndCompactAsync(long snapshotRevision, uint epoch, long createdAtUtcTicks, byte[] encryptedSnapshot, CancellationToken ct = default)
+         => inner.SaveSnapshotAndCompactAsync(snapshotRevision, epoch, createdAtUtcTicks, encryptedSnapshot, ct);
+
+      public ValueTask<IReadOnlyList<uint>> GetReferencedEpochsAsync(CancellationToken ct = default)
+         => inner.GetReferencedEpochsAsync(ct);
+   }
+
+   private sealed class ReentrantSyncObserver(SyncedSecretVault vault, Action onSynced) : ISecretChangeObserver
+   {
+      private int _invoked;
+
+      public void OnChanged(in SecretChangeEvent changeEvent)
+      {
+         if (Interlocked.Exchange(ref _invoked, 1) == 0)
+         {
+            var result = vault.SyncAsync().AsTask().GetAwaiter().GetResult();
+
+            if (result.IsSuccess)
+            {
+               onSynced();
+            }
          }
       }
    }

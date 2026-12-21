@@ -516,6 +516,34 @@ public sealed class InMemorySecretVault : ISecretVault
    /// </summary>
    public VoidResult<SecretError> RestoreBinarySnapshot(ReadOnlySpan<byte> snapshot, bool notifyObservers = false)
    {
+      var result = RestoreBinarySnapshotCore(snapshot, notifyObservers, out var pendingEvents, out var observersSnapshot);
+
+      if (result.IsSuccess && pendingEvents is not null)
+      {
+         for (var i = 0; i < pendingEvents.Count; i++)
+         {
+            NotifyObservers(observersSnapshot, pendingEvents[i]);
+         }
+      }
+
+      return result;
+   }
+
+   internal VoidResult<SecretError> RestoreBinarySnapshotDeferred(
+      ReadOnlySpan<byte> snapshot,
+      bool notifyObservers,
+      out List<SecretChangeEvent>? pendingEvents)
+      => RestoreBinarySnapshotCore(snapshot, notifyObservers, out pendingEvents, out _);
+
+   private VoidResult<SecretError> RestoreBinarySnapshotCore(
+      ReadOnlySpan<byte> snapshot,
+      bool notifyObservers,
+      out List<SecretChangeEvent>? pendingEvents,
+      out ISecretChangeObserver[] observersSnapshot)
+   {
+      pendingEvents = null;
+      observersSnapshot = [];
+
       if (snapshot.Length < 9)
       {
          return new(SecretError.CorruptedData("Vault snapshot is truncated."));
@@ -648,9 +676,6 @@ public sealed class InMemorySecretVault : ISecretVault
             return new(SecretError.CorruptedData("Vault snapshot contains unexpected trailing bytes."));
          }
 
-         ISecretChangeObserver[] observersSnapshot = [];
-         List<SecretChangeEvent>? pendingEvents = null;
-
          lock (_gate)
          {
             ThrowIfDisposed();
@@ -671,14 +696,6 @@ public sealed class InMemorySecretVault : ISecretVault
             }
 
             committed = true;
-         }
-
-         if (pendingEvents is not null)
-         {
-            for (var i = 0; i < pendingEvents.Count; i++)
-            {
-               NotifyObservers(observersSnapshot, pendingEvents[i]);
-            }
          }
 
          return new();
@@ -705,6 +722,38 @@ public sealed class InMemorySecretVault : ISecretVault
    {
       lock (_gate)
       {
+         DisposeDictionary(_secrets);
+         _secrets.Clear();
+      }
+   }
+
+   internal void ClearAndZeroDeferred(out List<SecretChangeEvent>? removedEvents)
+   {
+      removedEvents = null;
+
+      lock (_gate)
+      {
+         if (_observers.Count > 0 && _secrets.Count > 0)
+         {
+            var now = _timeProvider.GetUtcNow();
+            removedEvents = new List<SecretChangeEvent>(_secrets.Count);
+
+            foreach (var pair in _secrets)
+            {
+               if (pair.Value.Count == 0)
+               {
+                  continue;
+               }
+
+               var latest = pair.Value[^1].Metadata;
+
+               if (!latest.IsDeleted && !latest.IsDestroyed)
+               {
+                  removedEvents.Add(new SecretChangeEvent(now, SecretChangeKind.SoftDeleted, pair.Key, latest.Version));
+               }
+            }
+         }
+
          DisposeDictionary(_secrets);
          _secrets.Clear();
       }
@@ -784,14 +833,34 @@ public sealed class InMemorySecretVault : ISecretVault
       return SetDeterministicCore(name, value, now, expiresAt, options.ExpectedVersion, options.MaxVersions, options.Tags, out pendingEvent, out _);
    }
 
+   internal Result<SecretMetadata, SecretError> SetDeterministicDeferred(
+      string name,
+      ReadOnlySpan<byte> value,
+      DateTimeOffset createdAt,
+      DateTimeOffset? expiresAt,
+      uint? expectedVersion,
+      int maxVersions,
+      IReadOnlyDictionary<string, string>? tags,
+      out SecretChangeEvent? pendingEvent)
+      => SetDeterministicCore(name, value, createdAt, expiresAt, expectedVersion, maxVersions, tags, out pendingEvent, out _);
+
    internal VoidResult<SecretError> DeleteDeferred(string name, out SecretChangeEvent? pendingEvent)
       => DeleteDeterministicCore(name, _timeProvider.GetUtcNow(), out pendingEvent, out _);
+
+   internal VoidResult<SecretError> DeleteDeterministicDeferred(string name, DateTimeOffset deletedAt, out SecretChangeEvent? pendingEvent)
+      => DeleteDeterministicCore(name, deletedAt, out pendingEvent, out _);
 
    internal VoidResult<SecretError> UndeleteDeferred(string name, out SecretChangeEvent? pendingEvent)
       => UndeleteDeterministicCore(name, _timeProvider.GetUtcNow(), out pendingEvent, out _);
 
+   internal VoidResult<SecretError> UndeleteDeterministicDeferred(string name, DateTimeOffset restoredAt, out SecretChangeEvent? pendingEvent)
+      => UndeleteDeterministicCore(name, restoredAt, out pendingEvent, out _);
+
    internal VoidResult<SecretError> DestroyDeferred(string name, uint? version, out SecretChangeEvent? pendingEvent)
       => DestroyDeterministicCore(name, version, _timeProvider.GetUtcNow(), out pendingEvent, out _);
+
+   internal VoidResult<SecretError> DestroyDeterministicDeferred(string name, uint? version, DateTimeOffset destroyedAt, out SecretChangeEvent? pendingEvent)
+      => DestroyDeterministicCore(name, version, destroyedAt, out pendingEvent, out _);
 
    internal void NotifyDeferred(in SecretChangeEvent changeEvent)
    {
@@ -808,6 +877,31 @@ public sealed class InMemorySecretVault : ISecretVault
       }
 
       NotifyObservers(observersSnapshot, changeEvent);
+   }
+
+   internal void NotifyDeferredBatch(IReadOnlyList<SecretChangeEvent> changeEvents)
+   {
+      if (changeEvents.Count == 0)
+      {
+         return;
+      }
+
+      ISecretChangeObserver[] observersSnapshot;
+
+      lock (_gate)
+      {
+         if (_disposed || _observers.Count == 0)
+         {
+            return;
+         }
+
+         observersSnapshot = SnapshotObserversLocked();
+      }
+
+      for (var i = 0; i < changeEvents.Count; i++)
+      {
+         NotifyObservers(observersSnapshot, changeEvents[i]);
+      }
    }
 
    private Result<SecretMetadata, SecretError> SetDeterministicCore(

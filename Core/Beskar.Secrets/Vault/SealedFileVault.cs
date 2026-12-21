@@ -317,6 +317,9 @@ public sealed class SealedFileVault : ISecretVault
    {
       ArgumentNullException.ThrowIfNull(share);
 
+      UnsealProgress completedProgress = default;
+      var unsealedNow = false;
+
       lock (_gate)
       {
          ThrowIfDisposed();
@@ -406,13 +409,21 @@ public sealed class SealedFileVault : ISecretVault
                return new(unsealResult.Error);
             }
 
-            return new(new UnsealProgress(info.Threshold, info.Threshold, IsUnsealed: true));
+            completedProgress = new UnsealProgress(info.Threshold, info.Threshold, IsUnsealed: true);
+            unsealedNow = true;
          }
          finally
          {
             ClearStagedShamirSharesLocked();
          }
       }
+
+      if (unsealedNow)
+      {
+         _secrets.NotifyActiveSecrets();
+      }
+
+      return new(completedProgress);
    }
 
    /// <summary>Clears and zeroes any partially submitted Shamir unseal shares.</summary>
@@ -432,6 +443,9 @@ public sealed class SealedFileVault : ISecretVault
          return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Passphrase must not be empty."));
       }
 
+      var unsealedNow = false;
+      VoidResult<SecretError> result;
+
       lock (_gate)
       {
          ThrowIfDisposed();
@@ -455,8 +469,16 @@ public sealed class SealedFileVault : ISecretVault
             return new(readResult.Error);
          }
 
-         return UnsealFromBytesLocked(readResult.Success!, passphrase, rawMasterKey: default, expectedMode: SealModePassphrase);
+         result = UnsealFromBytesLocked(readResult.Success!, passphrase, rawMasterKey: default, expectedMode: SealModePassphrase);
+         unsealedNow = result.IsSuccess;
       }
+
+      if (unsealedNow)
+      {
+         _secrets.NotifyActiveSecrets();
+      }
+
+      return result;
    }
 
    /// <summary>Unseals an existing master-key-protected vault file from disk and loads its secrets and key ring.</summary>
@@ -467,6 +489,9 @@ public sealed class SealedFileVault : ISecretVault
          return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Master key must be exactly 32 bytes."));
       }
 
+      var unsealedNow = false;
+      VoidResult<SecretError> result;
+
       lock (_gate)
       {
          ThrowIfDisposed();
@@ -490,8 +515,16 @@ public sealed class SealedFileVault : ISecretVault
             return new(readResult.Error);
          }
 
-         return UnsealFromBytesLocked(readResult.Success!, passphrase: default, rawMasterKey: masterKey, expectedMode: SealModeMasterKey);
+         result = UnsealFromBytesLocked(readResult.Success!, passphrase: default, rawMasterKey: masterKey, expectedMode: SealModeMasterKey);
+         unsealedNow = result.IsSuccess;
       }
+
+      if (unsealedNow)
+      {
+         _secrets.NotifyActiveSecrets();
+      }
+
+      return result;
    }
 
    /// <summary>Rotates the vault's unseal passphrase without regenerating keys or losing secret versions.</summary>
@@ -598,6 +631,9 @@ public sealed class SealedFileVault : ISecretVault
    /// </summary>
    public void Seal()
    {
+      List<SecretChangeEvent>? removedEvents;
+      uint currentGen;
+
       lock (_gate)
       {
          ClearStagedShamirSharesLocked();
@@ -607,9 +643,15 @@ public sealed class SealedFileVault : ISecretVault
             return;
          }
 
-         var currentGen = GetAuditGeneration();
-         ClearSensitiveStateLocked();
-         EmitAudit(SecretAuditAction.VaultSealed, _options.FilePath, currentGen, succeeded: true);
+         currentGen = GetAuditGeneration();
+         ClearSensitiveStateLocked(out removedEvents);
+      }
+
+      EmitAudit(SecretAuditAction.VaultSealed, _options.FilePath, currentGen, succeeded: true);
+
+      if (removedEvents is { Count: > 0 })
+      {
+         _secrets.NotifyDeferredBatch(removedEvents);
       }
    }
 
@@ -1505,6 +1547,14 @@ public sealed class SealedFileVault : ISecretVault
    {
       _isUnsealed = false;
       _secrets.ClearAndZero();
+      _keyRing.ClearAndZero();
+      ClearCredentialsLocked();
+   }
+
+   private void ClearSensitiveStateLocked(out List<SecretChangeEvent>? removedEvents)
+   {
+      _isUnsealed = false;
+      _secrets.ClearAndZeroDeferred(out removedEvents);
       _keyRing.ClearAndZero();
       ClearCredentialsLocked();
    }

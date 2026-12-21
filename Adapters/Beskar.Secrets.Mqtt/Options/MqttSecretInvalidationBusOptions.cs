@@ -23,6 +23,8 @@ public sealed class MqttSecretInvalidationBusOptions
    /// Gets or sets an optional shared HMAC-SHA256 key used to authenticate MQTT v5.0 invalidation notifications.
    /// When configured, outgoing notifications are signed with a topic-bound MAC in <see cref="SignatureHeaderName"/>
    /// and incoming unsigned or tampered notifications are rejected before triggering a database sync.
+   /// In production clusters, always configure a high-entropy shared key (at least 32 bytes) to prevent unauthorized
+   /// broker publishers from triggering database sync amplification.
    /// </summary>
    public ReadOnlyMemory<byte>? HmacKey { get; init; }
 

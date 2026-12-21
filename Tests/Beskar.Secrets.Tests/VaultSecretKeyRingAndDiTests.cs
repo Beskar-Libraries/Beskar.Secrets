@@ -219,4 +219,35 @@ public sealed class VaultSecretKeyRingAndDiTests
       var revokedActive = await ring.RevokeKeyAsync("async/key", 2, allowRevokeActive: true);
       await Assert.That(revokedActive.IsSuccess).IsTrue();
    }
+
+   [Test]
+   public async Task AddBeskarSecretsHonorsExplicitAuditSinkAndTimeProviderOverExistingRegistrations()
+   {
+      var initialSink = new RecordingAuditSink();
+      var explicitSink = new RecordingAuditSink();
+      var explicitClock = new FakeTimeProvider(new DateTimeOffset(2028, 3, 15, 0, 0, 0, TimeSpan.Zero));
+
+      using var vault = new InMemorySecretVault(explicitClock, explicitSink);
+      using var keyRing = new InMemoryKeyRing(explicitClock, explicitSink);
+      keyRing.CreateKey("k1");
+
+      var services = new ServiceCollection();
+      services.AddSingleton<ISecretAuditSink>(initialSink);
+      services.AddBeskarSecrets(vault, keyRing, auditSink: explicitSink, timeProvider: explicitClock);
+
+      await using var provider = services.BuildServiceProvider(new ServiceProviderOptions
+      {
+         ValidateScopes = true,
+         ValidateOnBuild = true
+      });
+
+      await Assert.That(provider.GetRequiredService<ISecretAuditSink>()).IsSameReferenceAs(explicitSink);
+      await Assert.That(provider.GetRequiredService<TimeProvider>()).IsSameReferenceAs(explicitClock);
+
+      var protector = provider.GetRequiredService<EnvelopeProtector>();
+      var enc = protector.EncryptToArray("k1", "payload"u8);
+      await Assert.That(enc.IsSuccess).IsTrue();
+      await Assert.That(explicitSink.Snapshot().Any(static e => e.Action == SecretAuditAction.EnvelopeEncrypted)).IsTrue();
+      await Assert.That(initialSink.Snapshot().Count).IsEqualTo(0);
+   }
 }

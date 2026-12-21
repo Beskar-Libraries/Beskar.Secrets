@@ -14,6 +14,7 @@ public sealed class EpochSealingKeyRing : IDisposable
 {
    private readonly Lock _gate = new();
    private readonly Dictionary<uint, PinnedSecretBuffer> _epochs = [];
+   private readonly HashSet<uint> _retiredEpochs = [];
    private uint _currentEpoch;
    private bool _disposed;
 
@@ -70,9 +71,20 @@ public sealed class EpochSealingKeyRing : IDisposable
       {
          ThrowIfDisposed();
 
+         if (_retiredEpochs.Contains(epoch))
+         {
+            return new(SecretError.OperationGuarded($"Sealing epoch {epoch.ToString(CultureInfo.InvariantCulture)} has been retired and cannot be re-registered."));
+         }
+
          if (_epochs.ContainsKey(epoch))
          {
             return new(SecretError.VersionConflict($"Sealing epoch {epoch.ToString(CultureInfo.InvariantCulture)} already exists."));
+         }
+
+         if (promoteToCurrent && epoch < _currentEpoch)
+         {
+            return new(SecretError.OperationGuarded(
+               $"Refusing to downgrade active sealing epoch from {_currentEpoch.ToString(CultureInfo.InvariantCulture)} to {epoch.ToString(CultureInfo.InvariantCulture)}."));
          }
 
          _epochs[epoch] = PinnedSecretBuffer.CopyFrom(sealingKey, attemptOsLock: true);
@@ -130,6 +142,7 @@ public sealed class EpochSealingKeyRing : IDisposable
                $"Sealing epoch {epoch.ToString(CultureInfo.InvariantCulture)} is not registered."));
          }
 
+         _retiredEpochs.Add(epoch);
          lease.Dispose();
          return new();
       }
@@ -194,14 +207,27 @@ public sealed class EpochSealingKeyRing : IDisposable
          var first = ordered[0];
          var clone = new EpochSealingKeyRing(_epochs[first].AsSpan(), first);
 
-         for (var i = 1; i < ordered.Count; i++)
+         try
          {
-            var epoch = ordered[i];
-            clone.RegisterEpoch(epoch, _epochs[epoch].AsSpan(), promoteToCurrent: false);
-         }
+            for (var i = 1; i < ordered.Count; i++)
+            {
+               var epoch = ordered[i];
+               clone.RegisterEpoch(epoch, _epochs[epoch].AsSpan(), promoteToCurrent: false);
+            }
 
-         clone.PromoteEpoch(_currentEpoch);
-         return clone;
+            foreach (var retired in _retiredEpochs)
+            {
+               clone._retiredEpochs.Add(retired);
+            }
+
+            clone.PromoteEpoch(_currentEpoch);
+            return clone;
+         }
+         catch
+         {
+            clone.Dispose();
+            throw;
+         }
       }
    }
 

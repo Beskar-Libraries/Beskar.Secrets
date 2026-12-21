@@ -110,7 +110,7 @@ internal static class MqttSecretSignature
       ReadOnlySpan<byte> hmacKey,
       Span<byte> destination)
    {
-      var totalLength = topicUtf8.Length + 1 + payload.Length;
+      var totalLength = checked(topicUtf8.Length + 1 + payload.Length);
 
       if (totalLength <= 512)
       {

@@ -1,3 +1,4 @@
+using System.Reflection;
 using Beskar.Audit.Contracts.Enums;
 using Beskar.Audit.Contracts.Interfaces;
 using Beskar.Audit.Contracts.Models;
@@ -266,6 +267,62 @@ public sealed class BeskarSecretsAuditTests
       await Assert.That(codes.Contains("key.revoked")).IsTrue();
       await Assert.That(recorder.RecordedCategories.All(static c => c == "ImmutableSecrets")).IsTrue();
       await Assert.That(recorder.RecordedActors.All(static a => a == "service-a")).IsTrue();
+   }
+
+   [Test]
+   public async Task AuditSinkDoesNotLeakPriorityChannelWaitersUnderSpacedRoutineTraffic()
+   {
+      var recorder = new RecordingControllableAuditRecorder();
+      await using var sink = new BeskarSecretsAuditSink(recorder, new SecretAuditOptions
+      {
+         AuditSuccessfulReads = true,
+         MaxQueuedEvents = 128
+      });
+
+      var routineChannelField = typeof(BeskarSecretsAuditSink).GetField("_channel", BindingFlags.Instance | BindingFlags.NonPublic)!;
+      var priorityChannelField = typeof(BeskarSecretsAuditSink).GetField("_priorityChannel", BindingFlags.Instance | BindingFlags.NonPublic)!;
+      var priorityChannel = priorityChannelField.GetValue(sink)!;
+      var routineChannel = routineChannelField.GetValue(sink)!;
+      var waitingReadersField = priorityChannel.GetType().GetField("_waitingReadersHead", BindingFlags.Instance | BindingFlags.NonPublic);
+
+      for (var i = 0; i < 60; i++)
+      {
+         var evt = new SecretAuditEvent(DateTimeOffset.UnixEpoch, SecretAuditAction.SecretRead, $"item/{i}", 1, Succeeded: true);
+         sink.Record(in evt);
+
+         var spinUntil = Environment.TickCount64 + 2_000;
+
+         while (sink.TotalRecorded < i + 1 && Environment.TickCount64 < spinUntil)
+         {
+            await Task.Yield();
+         }
+      }
+
+      await Assert.That(sink.TotalRecorded).IsEqualTo(60L);
+      await Assert.That(routineChannel).IsNotNull();
+
+      if (waitingReadersField is not null)
+      {
+         var head = waitingReadersField.GetValue(priorityChannel);
+         var count = 0;
+         var current = head;
+         var nextField = head?.GetType().GetField("Next", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+
+         while (current is not null && count < 100)
+         {
+            count++;
+            current = nextField?.GetValue(current);
+
+            if (ReferenceEquals(current, head))
+            {
+               break;
+            }
+         }
+
+         await Assert.That(count).IsLessThanOrEqualTo(1);
+      }
+
+      await sink.FlushAsync();
    }
 
    private sealed class RecordingControllableAuditRecorder : IAuditRecorder

@@ -295,6 +295,55 @@ public sealed class MqttSecretInvalidationBusTests
       await Assert.That(victim.Bus.TotalRejected).IsEqualTo(0L);
    }
 
+   [Test]
+   public async Task ConstructorValidatesQualityOfServiceAndHandlesNullSignatureHeaderWithoutHmac()
+   {
+      await using var client = MqttClientFactory.Create(new MemoryNetworkClient(new MemoryTransportOptions()));
+
+      await Assert.That(() => new MqttSecretInvalidationBus(client, new MqttSecretInvalidationBusOptions { QualityOfService = (QualityOfServiceType)99 })).Throws<ArgumentOutOfRangeException>();
+
+      await using var bus = new MqttSecretInvalidationBus(client, new MqttSecretInvalidationBusOptions { SignatureHeaderName = null! });
+      await Assert.That(bus.Topic).IsEqualTo("beskar/secrets/invalidations");
+   }
+
+   [Test]
+   public async Task OversizedPayloadIsRejectedBeforeVerification()
+   {
+      const string topic = "beskar/secrets/oversized/invalidations";
+      var keyBytes = new byte[32];
+      RandomNumberGenerator.Fill(keyBytes);
+
+      await using var cluster = await MqttTestClusterHarness.StartClusterAsync(
+         nodeCount: 2,
+         hmacKey: keyBytes,
+         topic: topic);
+
+      var victim = cluster.Nodes[1];
+      await using var sender = await cluster.ConnectRawClientAsync("oversized-sender");
+
+      var oversizedPayload = new byte[19 + ushort.MaxValue + ushort.MaxValue + 1];
+      var topicBytes = Encoding.UTF8.GetBytes(topic);
+      var publish = new PublishOptions(oversizedPayload.Length + 256)
+      {
+         TopicUtf8Bytes = topicBytes,
+         Payload = new ReadOnlySequence<byte>(oversizedPayload),
+         QualityOfService = QualityOfServiceType.AtLeastOnce
+      };
+      publish.UserProperties.Add("x-beskar-signature"u8, ComputeValidSignature(topicBytes, oversizedPayload, keyBytes));
+
+      await sender.PublishAsync(publish);
+
+      var deadline = Environment.TickCount64 + 3_000;
+
+      while (Environment.TickCount64 < deadline && victim.Bus.TotalRejected < 1L)
+      {
+         await Task.Delay(15);
+      }
+
+      await Assert.That(victim.Bus.TotalRejected).IsEqualTo(1L);
+      await Assert.That(victim.Bus.TotalReceived).IsEqualTo(0L);
+   }
+
    private static byte[] ComputeValidSignature(ReadOnlySpan<byte> topicUtf8, ReadOnlySpan<byte> payload, ReadOnlySpan<byte> key)
    {
       var input = new byte[topicUtf8.Length + 1 + payload.Length];

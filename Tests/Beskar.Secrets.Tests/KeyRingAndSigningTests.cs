@@ -364,4 +364,34 @@ public sealed class KeyRingAndSigningTests
       await Assert.That(downgrade.Error.Code).IsEqualTo(SecretErrorCode.OperationGuarded);
       await Assert.That(ring.CurrentEpoch).IsEqualTo(2u);
    }
+
+   [Test]
+   public async Task EpochSealingKeyRingRefusesRetiredEpochReuseAndLowerPromoteToCurrentAndPreservesRetiredSetOnClone()
+   {
+      var k1 = new byte[32];
+      var k2 = new byte[32];
+      var k3 = new byte[32];
+      RandomNumberGenerator.Fill(k1);
+      RandomNumberGenerator.Fill(k2);
+      RandomNumberGenerator.Fill(k3);
+
+      using var ring = new EpochSealingKeyRing(k2, 2);
+
+      var lowerPromote = ring.RegisterEpoch(1, k1, promoteToCurrent: true);
+      await Assert.That(lowerPromote.Failed).IsTrue();
+      await Assert.That(lowerPromote.Error.Code).IsEqualTo(SecretErrorCode.OperationGuarded);
+      await Assert.That(ring.CurrentEpoch).IsEqualTo(2u);
+
+      await Assert.That(ring.RegisterEpoch(3, k3, promoteToCurrent: true).IsSuccess).IsTrue();
+      await Assert.That(ring.RetireEpoch(2).IsSuccess).IsTrue();
+
+      var reuseRetired = ring.RegisterEpoch(2, k2, promoteToCurrent: false);
+      await Assert.That(reuseRetired.Failed).IsTrue();
+      await Assert.That(reuseRetired.Error.Code).IsEqualTo(SecretErrorCode.OperationGuarded);
+
+      using var clone = ring.Clone();
+      var reuseOnClone = clone.RegisterEpoch(2, k2, promoteToCurrent: false);
+      await Assert.That(reuseOnClone.Failed).IsTrue();
+      await Assert.That(reuseOnClone.Error.Code).IsEqualTo(SecretErrorCode.OperationGuarded);
+   }
 }
