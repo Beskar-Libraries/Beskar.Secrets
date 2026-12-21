@@ -1,0 +1,113 @@
+using System.Buffers;
+using System.Buffers.Text;
+using System.Security.Cryptography;
+using Beskar.Memory.Results;
+using Beskar.Secrets.Contracts.Enums;
+using Beskar.Secrets.Contracts.Interfaces;
+using Beskar.Secrets.Contracts.Primitives;
+using Beskar.Secrets.Crypto;
+
+namespace Beskar.Secrets.Keys;
+
+/// <summary>
+/// Loads a 256-bit bootstrap root key from a raw 32-byte or Base64/Base64Url-encoded file
+/// (such as a Kubernetes tmpfs mounted secret or systemd <c>LoadCredential</c> path).
+/// </summary>
+public sealed class CredentialFileRootKeyProvider : IRootKeyProvider
+{
+   private readonly string _filePath;
+
+   /// <summary>Initializes a new <see cref="CredentialFileRootKeyProvider"/> targeting <paramref name="filePath"/>.</summary>
+   public CredentialFileRootKeyProvider(string filePath)
+   {
+      ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+      _filePath = filePath;
+   }
+
+   /// <inheritdoc />
+   public async ValueTask<Result<SecretLease, SecretError>> LoadRootKeyAsync(CancellationToken ct = default)
+   {
+      if (!File.Exists(_filePath))
+      {
+         return new(SecretError.NotFound(_filePath));
+      }
+
+      byte[] rawBytes;
+
+      try
+      {
+         rawBytes = await File.ReadAllBytesAsync(_filePath, ct).ConfigureAwait(false);
+      }
+      catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+      {
+         return new(SecretError.StorageFailure($"Failed to read credential file '{_filePath}': {ex.Message}"));
+      }
+
+      try
+      {
+         return DecodeKeyBytes(rawBytes);
+      }
+      finally
+      {
+         CryptographicOperations.ZeroMemory(rawBytes);
+      }
+   }
+
+   internal static Result<SecretLease, SecretError> DecodeKeyBytes(ReadOnlySpan<byte> raw)
+   {
+      if (raw.Length == AeadCipher.KeySizeBytes)
+      {
+         return new(SecretLease.CopyFrom(raw));
+      }
+
+      var trimmed = TrimAsciiWhitespace(raw);
+
+      if (trimmed.Length == AeadCipher.KeySizeBytes)
+      {
+         return new(SecretLease.CopyFrom(trimmed));
+      }
+
+      Span<byte> decoded = stackalloc byte[64];
+
+      try
+      {
+         if (Base64Url.DecodeFromUtf8(trimmed, decoded, out _, out var written) == OperationStatus.Done
+            && written == AeadCipher.KeySizeBytes)
+         {
+            return new(SecretLease.CopyFrom(decoded[..written]));
+         }
+
+         if (Base64.DecodeFromUtf8(trimmed, decoded, out _, out written) == OperationStatus.Done
+            && written == AeadCipher.KeySizeBytes)
+         {
+            return new(SecretLease.CopyFrom(decoded[..written]));
+         }
+
+         return new(SecretError.Create(SecretErrorCode.InvalidUnsealKey, "Bootstrap root key must be 32 raw bytes or a 32-byte Base64/Base64Url string."));
+      }
+      finally
+      {
+         CryptographicOperations.ZeroMemory(decoded);
+      }
+   }
+
+   private static ReadOnlySpan<byte> TrimAsciiWhitespace(ReadOnlySpan<byte> input)
+   {
+      var start = 0;
+      var end = input.Length - 1;
+
+      while (start <= end && IsWhitespace(input[start]))
+      {
+         start++;
+      }
+
+      while (end >= start && IsWhitespace(input[end]))
+      {
+         end--;
+      }
+
+      return start > end ? [] : input[start..(end + 1)];
+   }
+
+   private static bool IsWhitespace(byte b) => b is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n';
+}
