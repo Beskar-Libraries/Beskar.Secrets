@@ -25,7 +25,8 @@ public static class SecretSyncPayloadCodec
 {
    private const uint WireMagic = 0x42534B44;
    private const byte WireVersion = 1;
-   private const int FrameHeaderLength = 4 + 1 + 1 + 4 + AeadCipher.NonceSizeBytes + AeadCipher.TagSizeBytes + 4;
+   private const int SaltSizeBytes = 16;
+   private const int FrameHeaderLength = 4 + 1 + 1 + 4 + AeadCipher.NonceSizeBytes + AeadCipher.TagSizeBytes + SaltSizeBytes + 4;
 
    /// <summary>Encodes and encrypts a <see cref="SyncedMutationKind.PutSecret"/> row payload.</summary>
    public static Result<(uint Epoch, byte[] Ciphertext), SecretError> SealPutSecret(
@@ -48,7 +49,12 @@ public static class SecretSyncPayloadCodec
       {
          foreach (var pair in tags)
          {
-            plainSize += 4 + Encoding.UTF8.GetByteCount(pair.Key) + 4 + Encoding.UTF8.GetByteCount(pair.Value);
+            if (pair.Key is null || pair.Value is null)
+            {
+               return new(SecretError.InvalidArgument("Secret tag keys and values must not be null."));
+            }
+
+            plainSize = checked(plainSize + 4 + Encoding.UTF8.GetByteCount(pair.Key) + 4 + Encoding.UTF8.GetByteCount(pair.Value));
          }
       }
 
@@ -297,6 +303,11 @@ public static class SecretSyncPayloadCodec
    {
       ArgumentNullException.ThrowIfNull(sealingKeys);
 
+      if (string.IsNullOrEmpty(record.TargetName))
+      {
+         return new(SecretError.CorruptedData("Backing record target name must not be empty."));
+      }
+
       var encrypted = record.EncryptedPayload.AsSpan();
 
       if (encrypted.Length < FrameHeaderLength)
@@ -338,6 +349,7 @@ public static class SecretSyncPayloadCodec
 
       var nonce = reader.ReadBytes(AeadCipher.NonceSizeBytes);
       var tag = reader.ReadBytes(AeadCipher.TagSizeBytes);
+      var salt = reader.ReadBytes(SaltSizeBytes);
       var cipherLen = reader.ReadBigEndian<int>();
 
       if (cipherLen < 0 || reader.BytesRemaining != cipherLen)
@@ -346,6 +358,7 @@ public static class SecretSyncPayloadCodec
       }
 
       Span<byte> sealingKey = stackalloc byte[AeadCipher.KeySizeBytes];
+      Span<byte> rowKey = stackalloc byte[AeadCipher.KeySizeBytes];
 
       try
       {
@@ -363,13 +376,14 @@ public static class SecretSyncPayloadCodec
             : new SpanOwner<byte>(aadLen, clearArray: false);
 
          WriteRowAad(aadOwner.Span, algorithm, epoch, record.EntityKind, record.TargetName, record.Version);
+         KeyDerivation.DeriveSubkey(sealingKey, salt, aadOwner.Span, rowKey);
 
          var ciphertext = encrypted.Slice(FrameHeaderLength, cipherLen);
          using var plainOwner = new SpanOwner<byte>(cipherLen, clearArray: true);
 
          try
          {
-            var decResult = AeadCipher.Decrypt(algorithm, sealingKey, nonce, ciphertext, tag, plainOwner.Span, aadOwner.Span);
+            var decResult = AeadCipher.Decrypt(algorithm, rowKey, nonce, ciphertext, tag, plainOwner.Span, aadOwner.Span);
 
             if (decResult.Failed)
             {
@@ -385,6 +399,7 @@ public static class SecretSyncPayloadCodec
       }
       finally
       {
+         CryptographicOperations.ZeroMemory(rowKey);
          CryptographicOperations.ZeroMemory(sealingKey);
       }
    }
@@ -399,7 +414,9 @@ public static class SecretSyncPayloadCodec
       ArgumentNullException.ThrowIfNull(sealingKeys);
 
       Span<byte> sealingKey = stackalloc byte[AeadCipher.KeySizeBytes];
+      Span<byte> snapshotKey = stackalloc byte[AeadCipher.KeySizeBytes];
       Span<byte> nonce = stackalloc byte[AeadCipher.NonceSizeBytes];
+      Span<byte> salt = stackalloc byte[SaltSizeBytes];
       Span<byte> tag = stackalloc byte[AeadCipher.TagSizeBytes];
 
       try
@@ -413,24 +430,27 @@ public static class SecretSyncPayloadCodec
 
          var epoch = keyResult.Success;
          RandomNumberGenerator.Fill(nonce);
+         RandomNumberGenerator.Fill(salt);
 
          Span<byte> aad = stackalloc byte[26];
          WriteSnapshotAad(aad, algorithm, epoch, snapshotRevision);
+         KeyDerivation.DeriveSubkey(sealingKey, salt, aad, snapshotKey);
 
          var frame = new byte[FrameHeaderLength + plaintextSnapshot.Length];
          var ciphertextSlice = frame.AsSpan(FrameHeaderLength, plaintextSnapshot.Length);
-         var encResult = AeadCipher.Encrypt(algorithm, sealingKey, nonce, plaintextSnapshot, ciphertextSlice, tag, aad);
+         var encResult = AeadCipher.Encrypt(algorithm, snapshotKey, nonce, plaintextSnapshot, ciphertextSlice, tag, aad);
 
          if (encResult.Failed)
          {
             return new(encResult.Error);
          }
 
-         WriteFrameHeader(frame.AsSpan(0, FrameHeaderLength), algorithm, epoch, nonce, tag, plaintextSnapshot.Length);
+         WriteFrameHeader(frame.AsSpan(0, FrameHeaderLength), algorithm, epoch, nonce, tag, salt, plaintextSnapshot.Length);
          return new((epoch, frame));
       }
       finally
       {
+         CryptographicOperations.ZeroMemory(snapshotKey);
          CryptographicOperations.ZeroMemory(sealingKey);
       }
    }
@@ -483,6 +503,7 @@ public static class SecretSyncPayloadCodec
 
       var nonce = reader.ReadBytes(AeadCipher.NonceSizeBytes);
       var tag = reader.ReadBytes(AeadCipher.TagSizeBytes);
+      var salt = reader.ReadBytes(SaltSizeBytes);
       var cipherLen = reader.ReadBigEndian<int>();
 
       if (cipherLen < 0 || reader.BytesRemaining != cipherLen)
@@ -491,6 +512,7 @@ public static class SecretSyncPayloadCodec
       }
 
       Span<byte> sealingKey = stackalloc byte[AeadCipher.KeySizeBytes];
+      Span<byte> snapshotKey = stackalloc byte[AeadCipher.KeySizeBytes];
 
       try
       {
@@ -503,13 +525,14 @@ public static class SecretSyncPayloadCodec
 
          Span<byte> aad = stackalloc byte[26];
          WriteSnapshotAad(aad, algorithm, epoch, snapshot.SnapshotRevision);
+         KeyDerivation.DeriveSubkey(sealingKey, salt, aad, snapshotKey);
 
          var ciphertext = encrypted.Slice(FrameHeaderLength, cipherLen);
          using var plainOwner = new SpanOwner<byte>(cipherLen, clearArray: true);
 
          try
          {
-            var decResult = AeadCipher.Decrypt(algorithm, sealingKey, nonce, ciphertext, tag, plainOwner.Span, aad);
+            var decResult = AeadCipher.Decrypt(algorithm, snapshotKey, nonce, ciphertext, tag, plainOwner.Span, aad);
 
             if (decResult.Failed)
             {
@@ -525,6 +548,7 @@ public static class SecretSyncPayloadCodec
       }
       finally
       {
+         CryptographicOperations.ZeroMemory(snapshotKey);
          CryptographicOperations.ZeroMemory(sealingKey);
       }
    }
@@ -550,7 +574,9 @@ public static class SecretSyncPayloadCodec
       ReadOnlySpan<byte> plaintext)
    {
       Span<byte> sealingKey = stackalloc byte[AeadCipher.KeySizeBytes];
+      Span<byte> rowKey = stackalloc byte[AeadCipher.KeySizeBytes];
       Span<byte> nonce = stackalloc byte[AeadCipher.NonceSizeBytes];
+      Span<byte> salt = stackalloc byte[SaltSizeBytes];
       Span<byte> tag = stackalloc byte[AeadCipher.TagSizeBytes];
 
       try
@@ -564,6 +590,7 @@ public static class SecretSyncPayloadCodec
 
          var epoch = keyResult.Success;
          RandomNumberGenerator.Fill(nonce);
+         RandomNumberGenerator.Fill(salt);
 
          var aadLen = GetRowAadLength(targetName);
          Span<byte> aadStack = stackalloc byte[256];
@@ -572,21 +599,23 @@ public static class SecretSyncPayloadCodec
             : new SpanOwner<byte>(aadLen, clearArray: false);
 
          WriteRowAad(aadOwner.Span, algorithm, epoch, entityKind, targetName, version);
+         KeyDerivation.DeriveSubkey(sealingKey, salt, aadOwner.Span, rowKey);
 
          var frame = new byte[FrameHeaderLength + plaintext.Length];
          var ciphertextSlice = frame.AsSpan(FrameHeaderLength, plaintext.Length);
-         var encResult = AeadCipher.Encrypt(algorithm, sealingKey, nonce, plaintext, ciphertextSlice, tag, aadOwner.Span);
+         var encResult = AeadCipher.Encrypt(algorithm, rowKey, nonce, plaintext, ciphertextSlice, tag, aadOwner.Span);
 
          if (encResult.Failed)
          {
             return new(encResult.Error);
          }
 
-         WriteFrameHeader(frame.AsSpan(0, FrameHeaderLength), algorithm, epoch, nonce, tag, plaintext.Length);
+         WriteFrameHeader(frame.AsSpan(0, FrameHeaderLength), algorithm, epoch, nonce, tag, salt, plaintext.Length);
          return new((epoch, frame));
       }
       finally
       {
+         CryptographicOperations.ZeroMemory(rowKey);
          CryptographicOperations.ZeroMemory(sealingKey);
       }
    }
@@ -597,6 +626,7 @@ public static class SecretSyncPayloadCodec
       uint epoch,
       ReadOnlySpan<byte> nonce,
       ReadOnlySpan<byte> tag,
+      ReadOnlySpan<byte> salt,
       int ciphertextLength)
    {
       using var writer = new ByteWriter(destination);
@@ -606,6 +636,7 @@ public static class SecretSyncPayloadCodec
       writer.WriteBigEndian(epoch);
       writer.WriteBytes(nonce);
       writer.WriteBytes(tag);
+      writer.WriteBytes(salt);
       writer.WriteBigEndian(ciphertextLength);
    }
 

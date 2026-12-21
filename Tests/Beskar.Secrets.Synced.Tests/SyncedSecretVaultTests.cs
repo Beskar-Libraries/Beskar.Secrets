@@ -1,10 +1,15 @@
+using System.Buffers.Binary;
 using System.Security.Cryptography;
+using Beskar.Memory.Results;
 using Beskar.Secrets.Contracts.Enums;
 using Beskar.Secrets.Contracts.Models;
+using Beskar.Secrets.Contracts.Primitives;
 using Beskar.Secrets.Crypto;
 using Beskar.Secrets.Keys;
+using Beskar.Secrets.Synced.Codecs;
 using Beskar.Secrets.Synced.Enums;
 using Beskar.Secrets.Synced.Interfaces;
+using Beskar.Secrets.Synced.Models;
 using Beskar.Secrets.Synced.Options;
 using Beskar.Secrets.Synced.Stores;
 using Beskar.Secrets.Synced.Tests.Support;
@@ -253,6 +258,261 @@ public sealed class SyncedSecretVaultTests
       {
          using var entry = (await cold.GetAsync($"batch/item-{idx}")).Success!;
          await Assert.That(entry.Lease.ExposeUtf8String()).IsEqualTo($"value-{idx}");
+      }
+   }
+
+   [Test]
+   public async Task DeleteRaceAgainstConcurrentRotationConflictsInsteadOfDeletingNewVersion()
+   {
+      var innerStore = new InMemorySecretBackingStore();
+      var interceptStore = new InterceptingAppendStore(innerStore);
+      var key = new byte[32];
+      RandomNumberGenerator.Fill(key);
+
+      using var ring1 = new EpochSealingKeyRing(key, 1);
+      using var ring2 = new EpochSealingKeyRing(key, 1);
+      await using var node1 = new SyncedSecretVault(interceptStore, ring1, options: new SyncedSecretVaultOptions { NodeId = "node-1" });
+      await using var node2 = new SyncedSecretVault(innerStore, ring2, options: new SyncedSecretVaultOptions { NodeId = "node-2" });
+
+      await node1.StartAsync();
+      await node2.StartAsync();
+
+      await node1.SetUtf8Async("api/key", "v1-compromised");
+      await node2.SyncAsync();
+
+      var enteredDeleteAppend = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+      var allowDeleteAppend = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+      interceptStore.OnAppend = async (advancesHead, _) =>
+      {
+         if (!advancesHead)
+         {
+            enteredDeleteAppend.TrySetResult();
+            await allowDeleteAppend.Task.ConfigureAwait(false);
+         }
+      };
+
+      var staleDeleteTask = node1.DeleteAsync("api/key").AsTask();
+      await enteredDeleteAppend.Task;
+
+      var rotateResult = await node2.SetUtf8Async("api/key", "v2-fresh-rotation");
+      await Assert.That(rotateResult.IsSuccess).IsTrue();
+      await Assert.That(rotateResult.Success.Version).IsEqualTo(2u);
+
+      allowDeleteAppend.SetResult();
+      var deleteResult = await staleDeleteTask;
+
+      await Assert.That(deleteResult.Failed).IsTrue();
+      await Assert.That(deleteResult.Error.Code).IsEqualTo(SecretErrorCode.VersionConflict);
+
+      await node1.SyncAsync();
+      using var afterRead = (await node1.GetAsync("api/key")).Success!;
+      await Assert.That(afterRead.Metadata.Version).IsEqualTo(2u);
+      await Assert.That(afterRead.Lease.ExposeUtf8String()).IsEqualTo("v2-fresh-rotation");
+   }
+
+   [Test]
+   public async Task UnstartedSqliteVaultHealthCheckReturnsUnhealthyWithoutQueryingMissingTables()
+   {
+      var dir = Path.Combine(Path.GetTempPath(), $"bsk-unstarted-hc-{Guid.NewGuid():N}");
+      Directory.CreateDirectory(dir);
+      var dbPath = Path.Combine(dir, "fresh.db");
+
+      try
+      {
+         var key = new byte[32];
+         RandomNumberGenerator.Fill(key);
+         using var ring = new EpochSealingKeyRing(key, 1);
+         var store = new RelationalSecretBackingStore(() => new SqliteConnection($"Data Source={dbPath}"), SecretSqlDialect.Sqlite);
+         await using var vault = new SyncedSecretVault(store, ring);
+
+         var health = await vault.GetHealthAsync();
+         await Assert.That(health.IsHealthy).IsFalse();
+      }
+      finally
+      {
+         SqliteConnection.ClearAllPools();
+
+         if (Directory.Exists(dir))
+         {
+            Directory.Delete(dir, recursive: true);
+         }
+      }
+   }
+
+   [Test]
+   public async Task BackgroundSyncHandlesTransientStoreErrorsAndCorruptSnapshotRestorePreservesPriorState()
+   {
+      var innerStore = new InMemorySecretBackingStore();
+      var faulty = new ThrowingReadStore(innerStore);
+      var bus = new ManualInvalidationBus();
+      var key = new byte[32];
+      RandomNumberGenerator.Fill(key);
+
+      using var ring = new EpochSealingKeyRing(key, 1);
+      await using var vault = new SyncedSecretVault(faulty, ring, bus);
+      await vault.StartAsync();
+
+      await vault.SetUtf8Async("live/secret", "intact-value");
+
+      faulty.ThrowOnRead = true;
+      await bus.DeliverAsync(new SecretSyncNotification(99, SyncedEntityKind.Secret, SyncedMutationKind.PutSecret, "live/secret", "peer"));
+      faulty.ThrowOnRead = false;
+
+      using var altVault = new InMemorySecretVault();
+      await altVault.SetUtf8Async("live/secret", "overwritten-if-not-rolled-back");
+      using var validSecretsSnap = altVault.ExportBinarySnapshot();
+      byte[] badKeyRingSnap = [0xDE, 0xAD, 0xBE, 0xEF];
+      var combined = new byte[8 + validSecretsSnap.Length + badKeyRingSnap.Length];
+      BinaryPrimitives.WriteInt32BigEndian(combined.AsSpan(0, 4), validSecretsSnap.Length);
+      BinaryPrimitives.WriteInt32BigEndian(combined.AsSpan(4, 4), badKeyRingSnap.Length);
+      validSecretsSnap.AsSpan().CopyTo(combined.AsSpan(8));
+      badKeyRingSnap.CopyTo(combined.AsSpan(8 + validSecretsSnap.Length));
+
+      var sealedCorruptSnap = SecretSyncPayloadCodec.SealSnapshot(ring, CipherAlgorithm.Aes256Gcm, 50, combined).Success;
+      await innerStore.SaveSnapshotAndCompactAsync(50, sealedCorruptSnap.Epoch, 1000, sealedCorruptSnap.Ciphertext);
+
+      var syncRes = await vault.SyncAsync();
+      await Assert.That(syncRes.Failed).IsTrue();
+
+      using var preserved = (await vault.GetAsync("live/secret")).Success!;
+      await Assert.That(preserved.Lease.ExposeUtf8String()).IsEqualTo("intact-value");
+   }
+
+   private sealed class InterceptingAppendStore : ISecretBackingStore
+   {
+      private readonly ISecretBackingStore _inner;
+
+      public InterceptingAppendStore(ISecretBackingStore inner)
+      {
+         _inner = inner;
+      }
+
+      public Func<bool, CancellationToken, Task>? OnAppend { get; set; }
+
+      public ValueTask EnsureInitializedAsync(CancellationToken ct = default)
+         => _inner.EnsureInitializedAsync(ct);
+
+      public async ValueTask<Result<long, SecretError>> AppendMutationAsync(
+         SyncedEntityKind entityKind,
+         string targetName,
+         uint recordVersion,
+         uint epoch,
+         long createdAtUtcTicks,
+         byte[] encryptedPayload,
+         bool advancesHeadVersion,
+         uint? expectedHeadVersion,
+         CancellationToken ct = default)
+      {
+         if (OnAppend is not null)
+         {
+            await OnAppend(advancesHeadVersion, ct).ConfigureAwait(false);
+         }
+
+         return await _inner.AppendMutationAsync(
+            entityKind,
+            targetName,
+            recordVersion,
+            epoch,
+            createdAtUtcTicks,
+            encryptedPayload,
+            advancesHeadVersion,
+            expectedHeadVersion,
+            ct).ConfigureAwait(false);
+      }
+
+      public ValueTask<IReadOnlyList<EncryptedBackingRecord>> ReadChangesSinceAsync(long afterRevision, int maxCount, CancellationToken ct = default)
+         => _inner.ReadChangesSinceAsync(afterRevision, maxCount, ct);
+
+      public ValueTask<long> GetLatestRevisionAsync(CancellationToken ct = default)
+         => _inner.GetLatestRevisionAsync(ct);
+
+      public ValueTask<EncryptedBackingSnapshot?> ReadLatestSnapshotAsync(CancellationToken ct = default)
+         => _inner.ReadLatestSnapshotAsync(ct);
+
+      public ValueTask<VoidResult<SecretError>> SaveSnapshotAndCompactAsync(long snapshotRevision, uint epoch, long createdAtUtcTicks, byte[] encryptedSnapshot, CancellationToken ct = default)
+         => _inner.SaveSnapshotAndCompactAsync(snapshotRevision, epoch, createdAtUtcTicks, encryptedSnapshot, ct);
+
+      public ValueTask<IReadOnlyList<uint>> GetReferencedEpochsAsync(CancellationToken ct = default)
+         => _inner.GetReferencedEpochsAsync(ct);
+   }
+
+   private sealed class ThrowingReadStore : ISecretBackingStore
+   {
+      private readonly ISecretBackingStore _inner;
+
+      public ThrowingReadStore(ISecretBackingStore inner)
+      {
+         _inner = inner;
+      }
+
+      public bool ThrowOnRead { get; set; }
+
+      public ValueTask EnsureInitializedAsync(CancellationToken ct = default)
+         => _inner.EnsureInitializedAsync(ct);
+
+      public ValueTask<Result<long, SecretError>> AppendMutationAsync(
+         SyncedEntityKind entityKind,
+         string targetName,
+         uint recordVersion,
+         uint epoch,
+         long createdAtUtcTicks,
+         byte[] encryptedPayload,
+         bool advancesHeadVersion,
+         uint? expectedHeadVersion,
+         CancellationToken ct = default)
+         => _inner.AppendMutationAsync(entityKind, targetName, recordVersion, epoch, createdAtUtcTicks, encryptedPayload, advancesHeadVersion, expectedHeadVersion, ct);
+
+      public ValueTask<IReadOnlyList<EncryptedBackingRecord>> ReadChangesSinceAsync(long afterRevision, int maxCount, CancellationToken ct = default)
+      {
+         if (ThrowOnRead)
+         {
+            throw new IOException("simulated transient backing store failure");
+         }
+
+         return _inner.ReadChangesSinceAsync(afterRevision, maxCount, ct);
+      }
+
+      public ValueTask<long> GetLatestRevisionAsync(CancellationToken ct = default)
+         => _inner.GetLatestRevisionAsync(ct);
+
+      public ValueTask<EncryptedBackingSnapshot?> ReadLatestSnapshotAsync(CancellationToken ct = default)
+         => _inner.ReadLatestSnapshotAsync(ct);
+
+      public ValueTask<VoidResult<SecretError>> SaveSnapshotAndCompactAsync(long snapshotRevision, uint epoch, long createdAtUtcTicks, byte[] encryptedSnapshot, CancellationToken ct = default)
+         => _inner.SaveSnapshotAndCompactAsync(snapshotRevision, epoch, createdAtUtcTicks, encryptedSnapshot, ct);
+
+      public ValueTask<IReadOnlyList<uint>> GetReferencedEpochsAsync(CancellationToken ct = default)
+         => _inner.GetReferencedEpochsAsync(ct);
+   }
+
+   private sealed class ManualInvalidationBus : ISecretInvalidationBus
+   {
+      private Func<SecretSyncNotification, ValueTask>? _onNotification;
+
+      public ValueTask PublishAsync(SecretSyncNotification notification, CancellationToken ct = default)
+         => ValueTask.CompletedTask;
+
+      public ValueTask<IDisposable> SubscribeAsync(
+         Func<SecretSyncNotification, ValueTask> onNotification,
+         Func<ValueTask> onReconnected,
+         CancellationToken ct = default)
+      {
+         _onNotification = onNotification;
+         return ValueTask.FromResult<IDisposable>(new EmptyDisposable());
+      }
+
+      public ValueTask DeliverAsync(SecretSyncNotification notification)
+         => _onNotification is not null ? _onNotification(notification) : ValueTask.CompletedTask;
+
+      public ValueTask DisposeAsync()
+         => ValueTask.CompletedTask;
+
+      private sealed class EmptyDisposable : IDisposable
+      {
+         public void Dispose()
+         {
+         }
       }
    }
 }

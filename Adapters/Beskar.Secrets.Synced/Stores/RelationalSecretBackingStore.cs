@@ -143,11 +143,14 @@ public sealed class RelationalSecretBackingStore : ISecretBackingStore
 
       if (_dialect == SecretSqlDialect.Sqlite)
       {
-         await ExecuteNonQueryAsync(connection, null, "PRAGMA busy_timeout = 5000;", ct).ConfigureAwait(false);
-         await ExecuteNonQueryAsync(connection, null, "BEGIN IMMEDIATE;", ct).ConfigureAwait(false);
+         var txStarted = false;
 
          try
          {
+            await ExecuteNonQueryAsync(connection, null, "PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;", ct).ConfigureAwait(false);
+            await ExecuteNonQueryAsync(connection, null, "BEGIN IMMEDIATE;", ct).ConfigureAwait(false);
+            txStarted = true;
+
             var result = await AppendWithinOpenTransactionAsync(
                connection,
                transaction: null,
@@ -164,17 +167,33 @@ public sealed class RelationalSecretBackingStore : ISecretBackingStore
             if (result.IsSuccess)
             {
                await ExecuteNonQueryAsync(connection, null, "COMMIT;", ct).ConfigureAwait(false);
+               txStarted = false;
             }
             else
             {
                await TryRollbackSqliteAsync(connection).ConfigureAwait(false);
+               txStarted = false;
             }
 
             return result;
          }
+         catch (DbException ex) when (IsSqliteBusyOrLocked(ex))
+         {
+            if (txStarted)
+            {
+               await TryRollbackSqliteAsync(connection).ConfigureAwait(false);
+            }
+
+            return new(SecretError.VersionConflict(
+               $"SQLite database lock contention for '{targetName}' (ErrorCode {ex.ErrorCode.ToString(CultureInfo.InvariantCulture)})."));
+         }
          catch
          {
-            await TryRollbackSqliteAsync(connection).ConfigureAwait(false);
+            if (txStarted)
+            {
+               await TryRollbackSqliteAsync(connection).ConfigureAwait(false);
+            }
+
             throw;
          }
       }
@@ -338,27 +357,46 @@ public sealed class RelationalSecretBackingStore : ISecretBackingStore
 
       if (_dialect == SecretSqlDialect.Sqlite)
       {
-         await ExecuteNonQueryAsync(connection, null, "PRAGMA busy_timeout = 5000;", ct).ConfigureAwait(false);
-         await ExecuteNonQueryAsync(connection, null, "BEGIN IMMEDIATE;", ct).ConfigureAwait(false);
+         var txStarted = false;
 
          try
          {
+            await ExecuteNonQueryAsync(connection, null, "PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;", ct).ConfigureAwait(false);
+            await ExecuteNonQueryAsync(connection, null, "BEGIN IMMEDIATE;", ct).ConfigureAwait(false);
+            txStarted = true;
+
             var saveResult = await SaveSnapshotWithinTxAsync(connection, null, snapshotRevision, epoch, createdAtUtcTicks, encryptedSnapshot, ct).ConfigureAwait(false);
 
             if (saveResult.IsSuccess)
             {
                await ExecuteNonQueryAsync(connection, null, "COMMIT;", ct).ConfigureAwait(false);
+               txStarted = false;
             }
             else
             {
                await TryRollbackSqliteAsync(connection).ConfigureAwait(false);
+               txStarted = false;
             }
 
             return saveResult;
          }
+         catch (DbException ex) when (IsSqliteBusyOrLocked(ex))
+         {
+            if (txStarted)
+            {
+               await TryRollbackSqliteAsync(connection).ConfigureAwait(false);
+            }
+
+            return new(SecretError.VersionConflict(
+               $"SQLite database lock contention during snapshot compaction at revision {snapshotRevision.ToString(CultureInfo.InvariantCulture)} (ErrorCode {ex.ErrorCode.ToString(CultureInfo.InvariantCulture)})."));
+         }
          catch
          {
-            await TryRollbackSqliteAsync(connection).ConfigureAwait(false);
+            if (txStarted)
+            {
+               await TryRollbackSqliteAsync(connection).ConfigureAwait(false);
+            }
+
             throw;
          }
       }
@@ -671,6 +709,14 @@ public sealed class RelationalSecretBackingStore : ISecretBackingStore
 
       return conn;
    }
+
+   private static bool IsSqliteBusyOrLocked(DbException ex)
+      => ex.IsTransient
+         || ex.ErrorCode is 5 or 6
+         || ex.Message.Contains("SQLite Error 5:", StringComparison.OrdinalIgnoreCase)
+         || ex.Message.Contains("SQLite Error 6:", StringComparison.OrdinalIgnoreCase)
+         || ex.Message.Contains("database is locked", StringComparison.OrdinalIgnoreCase)
+         || ex.Message.Contains("database table is locked", StringComparison.OrdinalIgnoreCase);
 
    private static async ValueTask TryRollbackSqliteAsync(DbConnection connection)
    {

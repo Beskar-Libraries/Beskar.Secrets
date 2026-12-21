@@ -23,10 +23,13 @@ namespace Beskar.Secrets.Mqtt.Bus;
 /// </summary>
 public sealed class MqttSecretInvalidationBus : ISecretInvalidationBus
 {
+   private const int MinHmacKeyLengthBytes = 16;
+
    private readonly IMqttClient _client;
    private readonly MqttSecretInvalidationBusOptions _options;
    private readonly byte[] _topicUtf8;
    private readonly byte[] _signatureHeaderUtf8;
+   private readonly bool _requireHmac;
    private readonly Lock _keyLock = new();
    private PinnedSecretBuffer? _hmacKey;
    private long _totalPublished;
@@ -49,11 +52,18 @@ public sealed class MqttSecretInvalidationBus : ISecretInvalidationBus
          throw new ArgumentException("MQTT invalidation topic must not be empty.", nameof(options));
       }
 
+      if (_options.Topic.Contains('+', StringComparison.Ordinal)
+         || _options.Topic.Contains('#', StringComparison.Ordinal)
+         || _options.Topic.Contains('\0', StringComparison.Ordinal))
+      {
+         throw new ArgumentException("MQTT invalidation topic must not contain wildcard characters ('+', '#') or NUL bytes.", nameof(options));
+      }
+
       if (_options.HmacKey.HasValue)
       {
-         if (_options.HmacKey.Value.IsEmpty)
+         if (_options.HmacKey.Value.Length < MinHmacKeyLengthBytes)
          {
-            throw new ArgumentException("HMAC key must not be empty when specified.", nameof(options));
+            throw new ArgumentException("HMAC key must be at least 16 bytes (128 bits) when specified.", nameof(options));
          }
 
          if (string.IsNullOrWhiteSpace(_options.SignatureHeaderName))
@@ -61,6 +71,7 @@ public sealed class MqttSecretInvalidationBus : ISecretInvalidationBus
             throw new ArgumentException("Signature header name must not be empty when HmacKey is configured.", nameof(options));
          }
 
+         _requireHmac = true;
          _hmacKey = PinnedSecretBuffer.CopyFrom(_options.HmacKey.Value.Span, attemptOsLock: true);
       }
 
@@ -201,7 +212,7 @@ public sealed class MqttSecretInvalidationBus : ISecretInvalidationBus
 
    private bool TryAppendSignatureIfConfigured(PublishOptions options, ReadOnlySpan<byte> payload)
    {
-      if (_hmacKey is null)
+      if (!_requireHmac)
       {
          return true;
       }
@@ -233,7 +244,7 @@ public sealed class MqttSecretInvalidationBus : ISecretInvalidationBus
       UserPropertyCollection properties,
       ReadOnlySpan<byte> payload)
    {
-      if (_hmacKey is null)
+      if (!_requireHmac)
       {
          return true;
       }

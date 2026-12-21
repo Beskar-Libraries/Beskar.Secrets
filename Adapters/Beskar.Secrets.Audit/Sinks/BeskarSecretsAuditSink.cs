@@ -17,8 +17,28 @@ namespace Beskar.Secrets.Audit.Sinks;
 /// </summary>
 public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable, IDisposable
 {
+   private const int MinPriorityQueueCapacity = 64;
+   private static readonly TimeSpan SynchronousDisposeTimeout = TimeSpan.FromSeconds(5);
+
    private readonly IAuditRecorder _auditRecorder;
-   private readonly SecretAuditOptions _options;
+   private readonly string _category;
+   private readonly string _scopeType;
+   private readonly string _scopeId;
+   private readonly string _defaultActorId;
+   private readonly bool _auditSuccessfulReads;
+   private readonly bool _auditSuccessfulCryptoOperations;
+   private readonly AuditSeverity _readSeverity;
+   private readonly AuditSeverity _cryptoSeverity;
+   private readonly AuditSeverity _mutationSeverity;
+   private readonly AuditSeverity _destructiveSeverity;
+   private readonly AuditSeverity _guardedOperationSeverity;
+   private readonly AuditSeverity _securitySeverity;
+   private readonly Func<SecretAuditEvent, string?>? _actorResolver;
+   private readonly Func<SecretAuditEvent, string?>? _scopeIdResolver;
+   private readonly Func<SecretAuditEvent, string?>? _messageFormatter;
+   private readonly Action<Exception>? _onRecorderException;
+   private readonly Action<SecretAuditEvent>? _onEventDropped;
+   private readonly Channel<AuditWorkItem> _priorityChannel;
    private readonly Channel<AuditWorkItem> _channel;
    private readonly Task _drainTask;
    private long _totalRecorded;
@@ -33,15 +53,40 @@ public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable,
    {
       ArgumentNullException.ThrowIfNull(auditRecorder);
 
-      _options = options ?? new SecretAuditOptions();
-      ArgumentException.ThrowIfNullOrWhiteSpace(_options.Category);
-      ArgumentException.ThrowIfNullOrWhiteSpace(_options.ScopeType);
-      ArgumentException.ThrowIfNullOrWhiteSpace(_options.ScopeId);
-      ArgumentException.ThrowIfNullOrWhiteSpace(_options.DefaultActorId);
-      ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_options.MaxQueuedEvents);
+      var source = options ?? new SecretAuditOptions();
+      ArgumentException.ThrowIfNullOrWhiteSpace(source.Category);
+      ArgumentException.ThrowIfNullOrWhiteSpace(source.ScopeType);
+      ArgumentException.ThrowIfNullOrWhiteSpace(source.ScopeId);
+      ArgumentException.ThrowIfNullOrWhiteSpace(source.DefaultActorId);
+      ArgumentOutOfRangeException.ThrowIfNegativeOrZero(source.MaxQueuedEvents);
 
       _auditRecorder = auditRecorder;
-      _channel = Channel.CreateBounded<AuditWorkItem>(new BoundedChannelOptions(_options.MaxQueuedEvents)
+      _category = source.Category;
+      _scopeType = source.ScopeType;
+      _scopeId = source.ScopeId;
+      _defaultActorId = source.DefaultActorId;
+      _auditSuccessfulReads = source.AuditSuccessfulReads;
+      _auditSuccessfulCryptoOperations = source.AuditSuccessfulCryptoOperations;
+      _readSeverity = source.ReadSeverity;
+      _cryptoSeverity = source.CryptoSeverity;
+      _mutationSeverity = source.MutationSeverity;
+      _destructiveSeverity = source.DestructiveSeverity;
+      _guardedOperationSeverity = source.GuardedOperationSeverity;
+      _securitySeverity = source.SecuritySeverity;
+      _actorResolver = source.ActorResolver;
+      _scopeIdResolver = source.ScopeIdResolver;
+      _messageFormatter = source.MessageFormatter;
+      _onRecorderException = source.OnRecorderException;
+      _onEventDropped = source.OnEventDropped;
+
+      _priorityChannel = Channel.CreateBounded<AuditWorkItem>(new BoundedChannelOptions(Math.Max(MinPriorityQueueCapacity, source.MaxQueuedEvents))
+      {
+         SingleReader = true,
+         SingleWriter = false,
+         FullMode = BoundedChannelFullMode.Wait
+      });
+
+      _channel = Channel.CreateBounded<AuditWorkItem>(new BoundedChannelOptions(source.MaxQueuedEvents)
       {
          SingleReader = true,
          SingleWriter = false,
@@ -78,28 +123,38 @@ public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable,
 
       try
       {
-         actorId = _options.ActorResolver?.Invoke(auditEvent) ?? _options.DefaultActorId;
-         scopeId = _options.ScopeIdResolver?.Invoke(auditEvent) ?? _options.ScopeId;
+         actorId = _actorResolver?.Invoke(auditEvent) ?? _defaultActorId;
+         scopeId = _scopeIdResolver?.Invoke(auditEvent) ?? _scopeId;
       }
       catch
       {
-         actorId = _options.DefaultActorId;
-         scopeId = _options.ScopeId;
+         actorId = _defaultActorId;
+         scopeId = _scopeId;
       }
 
       if (string.IsNullOrWhiteSpace(actorId))
       {
-         actorId = _options.DefaultActorId;
+         actorId = _defaultActorId;
       }
 
       if (string.IsNullOrWhiteSpace(scopeId))
       {
-         scopeId = _options.ScopeId;
+         scopeId = _scopeId;
       }
 
-      if (!_channel.Writer.TryWrite(new AuditWorkItem(auditEvent, actorId, scopeId, FlushBarrier: null)))
+      var targetChannel = IsPriorityEvent(in auditEvent) ? _priorityChannel : _channel;
+
+      if (!targetChannel.Writer.TryWrite(new AuditWorkItem(auditEvent, actorId, scopeId, FlushBarrier: null)))
       {
          Interlocked.Increment(ref _totalDropped);
+
+         try
+         {
+            _onEventDropped?.Invoke(auditEvent);
+         }
+         catch
+         {
+         }
       }
    }
 
@@ -115,12 +170,13 @@ public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable,
          return;
       }
 
-      var barrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-      var item = new AuditWorkItem(default, string.Empty, string.Empty, barrier);
+      var priorityBarrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+      var routineBarrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
       try
       {
-         await _channel.Writer.WriteAsync(item, ct).ConfigureAwait(false);
+         await _priorityChannel.Writer.WriteAsync(new AuditWorkItem(default, string.Empty, string.Empty, priorityBarrier), ct).ConfigureAwait(false);
+         await _channel.Writer.WriteAsync(new AuditWorkItem(default, string.Empty, string.Empty, routineBarrier), ct).ConfigureAwait(false);
       }
       catch (ChannelClosedException)
       {
@@ -128,7 +184,8 @@ public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable,
          return;
       }
 
-      await barrier.Task.WaitAsync(ct).ConfigureAwait(false);
+      await priorityBarrier.Task.WaitAsync(ct).ConfigureAwait(false);
+      await routineBarrier.Task.WaitAsync(ct).ConfigureAwait(false);
    }
 
    /// <inheritdoc />
@@ -140,13 +197,32 @@ public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable,
          return;
       }
 
+      _priorityChannel.Writer.TryComplete();
       _channel.Writer.TryComplete();
       await _drainTask.ConfigureAwait(false);
    }
 
    /// <inheritdoc />
    public void Dispose()
-      => DisposeAsync().AsTask().GetAwaiter().GetResult();
+   {
+      if (Interlocked.Exchange(ref _disposed, 1) == 0)
+      {
+         _priorityChannel.Writer.TryComplete();
+         _channel.Writer.TryComplete();
+      }
+
+      _drainTask.Wait(SynchronousDisposeTimeout);
+   }
+
+   private static bool IsPriorityEvent(in SecretAuditEvent auditEvent)
+      => !auditEvent.Succeeded
+         || auditEvent.Action is SecretAuditAction.AccessDenied
+            or SecretAuditAction.UnsealFailed
+            or SecretAuditAction.OperationGuarded
+            or SecretAuditAction.SecretDestroyed
+            or SecretAuditAction.KeyRevoked
+            or SecretAuditAction.VaultMasterKeyRotated
+            or SecretAuditAction.ClusterKeyRotated;
 
    private bool ShouldAudit(in SecretAuditEvent auditEvent)
    {
@@ -155,12 +231,12 @@ public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable,
          return true;
       }
 
-      if (!_options.AuditSuccessfulReads && auditEvent.Action == SecretAuditAction.SecretRead)
+      if (!_auditSuccessfulReads && auditEvent.Action == SecretAuditAction.SecretRead)
       {
          return false;
       }
 
-      if (!_options.AuditSuccessfulCryptoOperations
+      if (!_auditSuccessfulCryptoOperations
          && auditEvent.Action is SecretAuditAction.EnvelopeEncrypted
             or SecretAuditAction.EnvelopeDecrypted
             or SecretAuditAction.EnvelopeRewrapped)
@@ -173,16 +249,66 @@ public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable,
 
    private async Task DrainLoopAsync()
    {
-      await foreach (var item in _channel.Reader.ReadAllAsync(CancellationToken.None).ConfigureAwait(false))
+      var priorityOpen = true;
+      var routineOpen = true;
+
+      while (priorityOpen || routineOpen)
       {
-         if (item.FlushBarrier is not null)
+         var processed = false;
+
+         while (priorityOpen && _priorityChannel.Reader.TryRead(out var priorityItem))
          {
-            item.FlushBarrier.TrySetResult();
+            processed = true;
+            await ProcessItemAsync(priorityItem).ConfigureAwait(false);
+         }
+
+         if (routineOpen && _channel.Reader.TryRead(out var routineItem))
+         {
+            processed = true;
+            await ProcessItemAsync(routineItem).ConfigureAwait(false);
+         }
+
+         if (processed)
+         {
             continue;
          }
 
-         await DispatchSingleAsync(item).ConfigureAwait(false);
+         if (priorityOpen && routineOpen)
+         {
+            var waitPriority = _priorityChannel.Reader.WaitToReadAsync(CancellationToken.None).AsTask();
+            var waitRoutine = _channel.Reader.WaitToReadAsync(CancellationToken.None).AsTask();
+            await Task.WhenAny(waitPriority, waitRoutine).ConfigureAwait(false);
+
+            if (waitPriority.IsCompletedSuccessfully && !waitPriority.Result)
+            {
+               priorityOpen = false;
+            }
+
+            if (waitRoutine.IsCompletedSuccessfully && !waitRoutine.Result)
+            {
+               routineOpen = false;
+            }
+         }
+         else if (priorityOpen)
+         {
+            priorityOpen = await _priorityChannel.Reader.WaitToReadAsync(CancellationToken.None).ConfigureAwait(false);
+         }
+         else
+         {
+            routineOpen = await _channel.Reader.WaitToReadAsync(CancellationToken.None).ConfigureAwait(false);
+         }
       }
+   }
+
+   private async ValueTask ProcessItemAsync(AuditWorkItem item)
+   {
+      if (item.FlushBarrier is not null)
+      {
+         item.FlushBarrier.TrySetResult();
+         return;
+      }
+
+      await DispatchSingleAsync(item).ConfigureAwait(false);
    }
 
    private async ValueTask DispatchSingleAsync(AuditWorkItem item)
@@ -191,18 +317,18 @@ public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable,
       {
          var evt = item.Event;
          var (eventCode, severity, defaultMessage) = ClassifyEvent(in evt);
-         var message = _options.MessageFormatter?.Invoke(evt) ?? defaultMessage;
+         var message = _messageFormatter?.Invoke(evt) ?? defaultMessage;
 
          await _auditRecorder.RecordRawAsync(
             eventCode: eventCode,
-            scopeType: _options.ScopeType,
+            scopeType: _scopeType,
             scopeId: item.ScopeId,
             actorId: item.ActorId,
             targetId: evt.Target,
             fields: (ref AuditExtraFieldsWriter fields) => WriteFields(ref fields, in evt),
             message: message,
             severity: severity,
-            category: _options.Category,
+            category: _category,
             ct: CancellationToken.None).ConfigureAwait(false);
 
          Interlocked.Increment(ref _totalRecorded);
@@ -213,7 +339,7 @@ public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable,
 
          try
          {
-            _options.OnRecorderException?.Invoke(ex);
+            _onRecorderException?.Invoke(ex);
          }
          catch
          {
@@ -234,17 +360,17 @@ public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable,
          {
             SecretAuditAction.AccessDenied => (
                "secret.access_denied",
-               _options.SecuritySeverity,
+               _securitySeverity,
                $"Access denied for '{evt.Target}' (v{versionText}, {errorName})."),
 
             SecretAuditAction.UnsealFailed => (
                "vault.unseal.failed",
-               _options.SecuritySeverity,
+               _securitySeverity,
                $"Vault unseal failed for '{evt.Target}' ({errorName})."),
 
             SecretAuditAction.OperationGuarded => (
                "secret.operation_guarded",
-               _options.GuardedOperationSeverity,
+               _guardedOperationSeverity,
                $"Safety guard blocked operation on '{evt.Target}' (v{versionText}, {errorName})."),
 
             SecretAuditAction.SecretRead => (
@@ -289,7 +415,7 @@ public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable,
 
             SecretAuditAction.VaultUnsealed => (
                "vault.unseal.failed",
-               _options.SecuritySeverity,
+               _securitySeverity,
                $"Failed to unseal vault '{evt.Target}' ({errorName})."),
 
             SecretAuditAction.VaultSealed => (
@@ -299,7 +425,7 @@ public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable,
 
             SecretAuditAction.VaultMasterKeyRotated => (
                "vault.master_key.rotate_failed",
-               _options.SecuritySeverity,
+               _securitySeverity,
                $"Failed to rotate master key for '{evt.Target}' ({errorName})."),
 
             SecretAuditAction.EnvelopeEncrypted => (
@@ -319,7 +445,7 @@ public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable,
 
             SecretAuditAction.ClusterKeyRotated => (
                "cluster.sealing_epoch.rotate_failed",
-               _options.SecuritySeverity,
+               _securitySeverity,
                $"Cluster sealing epoch operation failed for '{evt.Target}' (epoch {versionText}, {errorName})."),
 
             SecretAuditAction.VaultCompacted => (
@@ -338,12 +464,12 @@ public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable,
       {
          SecretAuditAction.SecretRead => (
             "secret.read",
-            _options.ReadSeverity,
+            _readSeverity,
             $"Read secret '{evt.Target}' (v{versionText})."),
 
          SecretAuditAction.SecretWritten => (
             "secret.written",
-            _options.MutationSeverity,
+            _mutationSeverity,
             $"Wrote secret '{evt.Target}' (v{versionText})."),
 
          SecretAuditAction.SecretDeleted => (
@@ -353,52 +479,52 @@ public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable,
 
          SecretAuditAction.SecretUndeleted => (
             "secret.undeleted",
-            _options.MutationSeverity,
+            _mutationSeverity,
             $"Restored secret '{evt.Target}' (v{versionText})."),
 
          SecretAuditAction.SecretDestroyed => (
             "secret.destroyed",
-            _options.DestructiveSeverity,
+            _destructiveSeverity,
             $"Permanently destroyed secret '{evt.Target}' (v{versionText})."),
 
          SecretAuditAction.KeyCreated => (
             "key.created",
-            _options.MutationSeverity,
+            _mutationSeverity,
             $"Created key '{evt.Target}' (v{versionText})."),
 
          SecretAuditAction.KeyRotated => (
             "key.rotated",
-            _options.MutationSeverity,
+            _mutationSeverity,
             $"Rotated key '{evt.Target}' to v{versionText}."),
 
          SecretAuditAction.KeyRevoked => (
             "key.revoked",
-            _options.DestructiveSeverity,
+            _destructiveSeverity,
             $"Revoked key '{evt.Target}' (v{versionText})."),
 
          SecretAuditAction.VaultUnsealed => (
             "vault.unsealed",
-            _options.MutationSeverity,
+            _mutationSeverity,
             $"Unsealed vault '{evt.Target}' (gen {versionText})."),
 
          SecretAuditAction.VaultSealed => (
             "vault.sealed",
-            _options.MutationSeverity,
+            _mutationSeverity,
             $"Sealed vault '{evt.Target}' (gen {versionText})."),
 
          SecretAuditAction.VaultMasterKeyRotated => (
             "vault.master_key.rotated",
-            _options.DestructiveSeverity,
+            _destructiveSeverity,
             $"Rotated vault master key for '{evt.Target}' (gen {versionText})."),
 
          SecretAuditAction.EnvelopeEncrypted => (
             "envelope.encrypted",
-            _options.CryptoSeverity,
+            _cryptoSeverity,
             $"Encrypted envelope with key '{evt.Target}' (v{versionText})."),
 
          SecretAuditAction.EnvelopeDecrypted => (
             "envelope.decrypted",
-            _options.CryptoSeverity,
+            _cryptoSeverity,
             $"Decrypted envelope with key '{evt.Target}' (v{versionText})."),
 
          SecretAuditAction.EnvelopeRewrapped => (
@@ -408,27 +534,27 @@ public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable,
 
          SecretAuditAction.ClusterKeyRotated => (
             "cluster.sealing_epoch.rotated",
-            _options.DestructiveSeverity,
+            _destructiveSeverity,
             $"Updated cluster sealing epoch on '{evt.Target}' (epoch {versionText})."),
 
          SecretAuditAction.VaultCompacted => (
             "cluster.vault.compacted",
-            _options.MutationSeverity,
+            _mutationSeverity,
             $"Compacted cluster vault '{evt.Target}' at revision {versionText}."),
 
          SecretAuditAction.AccessDenied => (
             "secret.access_denied",
-            _options.SecuritySeverity,
+            _securitySeverity,
             $"Access denied for '{evt.Target}' (v{versionText})."),
 
          SecretAuditAction.OperationGuarded => (
             "secret.operation_guarded",
-            _options.GuardedOperationSeverity,
+            _guardedOperationSeverity,
             $"Safety guard triggered on '{evt.Target}' (v{versionText})."),
 
          SecretAuditAction.UnsealFailed => (
             "vault.unseal.failed",
-            _options.SecuritySeverity,
+            _securitySeverity,
             $"Vault unseal failed for '{evt.Target}'."),
 
          _ => (
@@ -445,9 +571,9 @@ public sealed class BeskarSecretsAuditSink : ISecretAuditSink, IAsyncDisposable,
             or SecretErrorCode.AuthenticationFailed
             or SecretErrorCode.InvalidUnsealKey
             or SecretErrorCode.VaultLockedOut
-            or SecretErrorCode.RollbackDetected => _options.SecuritySeverity,
+            or SecretErrorCode.RollbackDetected => _securitySeverity,
 
-         SecretErrorCode.OperationGuarded => _options.GuardedOperationSeverity,
+         SecretErrorCode.OperationGuarded => _guardedOperationSeverity,
 
          _ => AuditSeverity.Warning
       };

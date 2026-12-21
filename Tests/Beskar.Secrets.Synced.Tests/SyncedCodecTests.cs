@@ -272,6 +272,55 @@ public sealed class SyncedCodecTests
       await Assert.That(SecretSyncPayloadCodec.SealRotateKey(epochs, CipherAlgorithm.Aes256Gcm, "k", 2, new byte[16], null, now, null).Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
    }
 
+   [Test]
+   public async Task PayloadCodecRejectsNullTargetNameNullTagValuesAndAuthenticatesPerRowSalt()
+   {
+      var key = new byte[32];
+      RandomNumberGenerator.Fill(key);
+      using var epochs = new EpochSealingKeyRing(key, 1);
+      var now = new DateTimeOffset(2026, 6, 15, 0, 0, 0, TimeSpan.Zero);
+
+      var badTagResult = SecretSyncPayloadCodec.SealPutSecret(
+         epochs,
+         CipherAlgorithm.Aes256Gcm,
+         "sec/tags",
+         1,
+         "val"u8,
+         now,
+         null,
+         0,
+         new Dictionary<string, string> { ["owner"] = null! });
+
+      await Assert.That(badTagResult.Failed).IsTrue();
+      await Assert.That(badTagResult.Error.Code).IsEqualTo(SecretErrorCode.InvalidArgument);
+
+      var sealedRow = SecretSyncPayloadCodec.SealPutSecret(
+         epochs,
+         CipherAlgorithm.Aes256Gcm,
+         "sec/salted",
+         1,
+         "payload-bytes"u8,
+         now,
+         null,
+         0,
+         null).Success;
+
+      var nullTargetRecord = new EncryptedBackingRecord(1, SyncedEntityKind.Secret, null!, 1, sealedRow.Epoch, now.UtcTicks, sealedRow.Ciphertext);
+      var nullTargetResult = SecretSyncPayloadCodec.UnsealRow(epochs, in nullTargetRecord);
+      await Assert.That(nullTargetResult.Failed).IsTrue();
+      await Assert.That(nullTargetResult.Error.Code).IsEqualTo(SecretErrorCode.CorruptedData);
+
+      var saltedFrameOverhead = sealedRow.Ciphertext.Length - (1 + 8 + 1 + 4 + 4 + 4 + "payload-bytes"u8.Length);
+      await Assert.That(saltedFrameOverhead).IsGreaterThanOrEqualTo(58);
+
+      var saltTampered = sealedRow.Ciphertext.ToArray();
+      saltTampered[40] ^= 0x01;
+      var saltTamperedRecord = new EncryptedBackingRecord(1, SyncedEntityKind.Secret, "sec/salted", 1, sealedRow.Epoch, now.UtcTicks, saltTampered);
+      var saltTamperedResult = SecretSyncPayloadCodec.UnsealRow(epochs, in saltTamperedRecord);
+      await Assert.That(saltTamperedResult.Failed).IsTrue();
+      await Assert.That(saltTamperedResult.Error.Code).IsEqualTo(SecretErrorCode.AuthenticationFailed);
+   }
+
    private static Beskar.Memory.Results.Result<(uint Epoch, byte[] Ciphertext), Beskar.Secrets.Contracts.Primitives.SecretError> SealDestroyAll(
       EpochSealingKeyRing epochs,
       CipherAlgorithm alg,

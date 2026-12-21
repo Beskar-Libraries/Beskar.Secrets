@@ -1,5 +1,9 @@
+using System.Security.Cryptography;
 using Beskar.Secrets.AspNetCore.Configuration;
 using Beskar.Secrets.AspNetCore.Extensions;
+using Beskar.Secrets.Keys;
+using Beskar.Secrets.Synced.Stores;
+using Beskar.Secrets.Synced.Vault;
 using Beskar.Secrets.Vault;
 using Microsoft.Extensions.Configuration;
 using TUnit.Assertions;
@@ -105,6 +109,41 @@ public sealed class BeskarSecretsConfigurationProviderTests
       {
          (config as IDisposable)?.Dispose();
       }
+   }
+
+   [Test]
+   public async Task ConfigurationProviderPopulatesAfterCompactedSyncedStartEnforcesPrefixBoundaryAndClearsOnDispose()
+   {
+      var key = new byte[32];
+      RandomNumberGenerator.Fill(key);
+      var store = new InMemorySecretBackingStore();
+
+      using var writerRing = new EpochSealingKeyRing(key, 1);
+      using var readerRing = new EpochSealingKeyRing(key, 1);
+
+      await using (var writer = new SyncedSecretVault(store, writerRing))
+      {
+         await writer.StartAsync();
+         await writer.SetUtf8Async("payments/stripe", "sk_live_compacted");
+         await writer.SetUtf8Async("payments-legacy/old", "legacy_excluded");
+         await writer.CompactAsync();
+      }
+
+      await using var coldNode = new SyncedSecretVault(store, readerRing);
+      var config = new ConfigurationBuilder()
+         .AddBeskarSecrets(coldNode, prefix: "payments", stripPrefix: true, reloadOnChange: true)
+         .Build();
+
+      await Assert.That(config["stripe"]).IsNull();
+
+      await coldNode.StartAsync();
+
+      await Assert.That(config["stripe"]).IsEqualTo("sk_live_compacted");
+      await Assert.That(config["-legacy:old"]).IsNull();
+      await Assert.That(config["payments-legacy:old"]).IsNull();
+
+      (config as IDisposable)?.Dispose();
+      await Assert.That(config["stripe"]).IsNull();
    }
 
    private static string ComputeExpectedKey(string secretName, string? prefix, bool stripPrefix)

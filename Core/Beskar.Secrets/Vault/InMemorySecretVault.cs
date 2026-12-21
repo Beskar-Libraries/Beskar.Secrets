@@ -710,6 +710,46 @@ public sealed class InMemorySecretVault : ISecretVault
       }
    }
 
+   internal void NotifyActiveSecrets()
+   {
+      List<SecretChangeEvent> events;
+      ISecretChangeObserver[] observersSnapshot;
+
+      lock (_gate)
+      {
+         ThrowIfDisposed();
+
+         if (_observers.Count == 0 || _secrets.Count == 0)
+         {
+            return;
+         }
+
+         var now = _timeProvider.GetUtcNow();
+         observersSnapshot = SnapshotObserversLocked();
+         events = new List<SecretChangeEvent>(_secrets.Count);
+
+         foreach (var pair in _secrets)
+         {
+            if (pair.Value.Count == 0)
+            {
+               continue;
+            }
+
+            var latest = pair.Value[^1].Metadata;
+
+            if (!latest.IsDeleted && !latest.IsDestroyed)
+            {
+               events.Add(new SecretChangeEvent(now, SecretChangeKind.Written, pair.Key, latest.Version));
+            }
+         }
+      }
+
+      for (var i = 0; i < events.Count; i++)
+      {
+         NotifyObservers(observersSnapshot, events[i]);
+      }
+   }
+
    /// <inheritdoc />
    public void Dispose()
    {

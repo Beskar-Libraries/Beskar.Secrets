@@ -213,6 +213,166 @@ public sealed class BeskarSecretsAuditTests
       await Assert.That(sink.TotalRecorded).IsEqualTo(before);
    }
 
+   [Test]
+   public async Task AuditSinkPreservesSecurityAndDestructiveEventsUnderRoutineBackpressureAndSnapshotsOptions()
+   {
+      var recorder = new RecordingControllableAuditRecorder();
+      var options = new SecretAuditOptions
+      {
+         Category = "ImmutableSecrets",
+         ScopeType = "vault",
+         ScopeId = "prod-vault",
+         DefaultActorId = "service-a",
+         MaxQueuedEvents = 4
+      };
+
+      await using var sink = new BeskarSecretsAuditSink(recorder, options);
+
+      options.Category = null!;
+      options.ScopeType = null!;
+      options.ScopeId = null!;
+      options.DefaultActorId = null!;
+      options.AuditSuccessfulReads = false;
+
+      var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+      recorder.BlockGate = gate;
+
+      for (var i = 0; i < 40; i++)
+      {
+         var routine = new SecretAuditEvent(DateTimeOffset.UnixEpoch, SecretAuditAction.SecretRead, $"routine/{i}", 1, Succeeded: true);
+         sink.Record(in routine);
+      }
+
+      var denied = new SecretAuditEvent(DateTimeOffset.UnixEpoch, SecretAuditAction.AccessDenied, "payments/root", 0, Succeeded: false, SecretErrorCode.AccessDenied);
+      var unsealFail = new SecretAuditEvent(DateTimeOffset.UnixEpoch, SecretAuditAction.UnsealFailed, "vault.bskv", 0, Succeeded: false, SecretErrorCode.InvalidUnsealKey);
+      var destroyed = new SecretAuditEvent(DateTimeOffset.UnixEpoch, SecretAuditAction.SecretDestroyed, "payments/root", 1, Succeeded: true);
+      var revoked = new SecretAuditEvent(DateTimeOffset.UnixEpoch, SecretAuditAction.KeyRevoked, "master-kek", 1, Succeeded: true);
+
+      sink.Record(in denied);
+      sink.Record(in unsealFail);
+      sink.Record(in destroyed);
+      sink.Record(in revoked);
+
+      gate.SetResult();
+      await sink.FlushAsync();
+
+      await Assert.That(sink.TotalDropped).IsGreaterThan(0L);
+      await Assert.That(sink.TotalFailed).IsEqualTo(0L);
+
+      var codes = recorder.RecordedEventCodes;
+      await Assert.That(codes.Contains("secret.access_denied")).IsTrue();
+      await Assert.That(codes.Contains("vault.unseal.failed")).IsTrue();
+      await Assert.That(codes.Contains("secret.destroyed")).IsTrue();
+      await Assert.That(codes.Contains("key.revoked")).IsTrue();
+      await Assert.That(recorder.RecordedCategories.All(static c => c == "ImmutableSecrets")).IsTrue();
+      await Assert.That(recorder.RecordedActors.All(static a => a == "service-a")).IsTrue();
+   }
+
+   private sealed class RecordingControllableAuditRecorder : IAuditRecorder
+   {
+      private readonly Lock _gate = new();
+      private readonly List<string> _eventCodes = [];
+      private readonly List<string?> _categories = [];
+      private readonly List<string?> _actors = [];
+
+      public TaskCompletionSource? BlockGate;
+
+      public IReadOnlyList<string> RecordedEventCodes
+      {
+         get
+         {
+            lock (_gate)
+            {
+               return [.. _eventCodes];
+            }
+         }
+      }
+
+      public IReadOnlyList<string?> RecordedCategories
+      {
+         get
+         {
+            lock (_gate)
+            {
+               return [.. _categories];
+            }
+         }
+      }
+
+      public IReadOnlyList<string?> RecordedActors
+      {
+         get
+         {
+            lock (_gate)
+            {
+               return [.. _actors];
+            }
+         }
+      }
+
+      public ValueTask<AuditRecord> RecordAsync<TEvent>(
+         in TEvent auditEvent,
+         AuditExtraFieldsAction? extraFields = null,
+         AuditSeverity? severityOverride = null,
+         CancellationToken ct = default)
+         where TEvent : IAuditEvent<TEvent>
+         => throw new NotSupportedException();
+
+      public ValueTask<AuditRecord?> RecordDiffAsync<TDiff>(
+         string? scopeType,
+         string? scopeId,
+         string? actorId,
+         string? targetId,
+         in TDiff before,
+         in TDiff after,
+         AuditExtraFieldsAction? extraFields = null,
+         string? message = null,
+         bool recordWhenUnchanged = false,
+         string? subjectId = null,
+         CancellationToken ct = default)
+         where TDiff : IAuditDiffable<TDiff>
+         => throw new NotSupportedException();
+
+      public async ValueTask<AuditRecord> RecordRawAsync(
+         string eventCode,
+         string? scopeType = null,
+         string? scopeId = null,
+         string? actorId = null,
+         string? targetId = null,
+         AuditExtraFieldsAction? fields = null,
+         string? message = null,
+         AuditSeverity severity = AuditSeverity.Info,
+         string? category = null,
+         CancellationToken ct = default)
+      {
+         var gate = BlockGate;
+
+         if (gate is not null)
+         {
+            await gate.Task.ConfigureAwait(false);
+         }
+
+         lock (_gate)
+         {
+            _eventCodes.Add(eventCode);
+            _categories.Add(category);
+            _actors.Add(actorId);
+         }
+
+         return default!;
+      }
+
+      public IAuditOperationScope BeginOperation(
+         string operationName,
+         string? scopeType = null,
+         string? scopeId = null,
+         string? actorId = null,
+         string? targetId = null,
+         string? category = null,
+         AuditSeverity severity = AuditSeverity.Info)
+         => throw new NotSupportedException();
+   }
+
    private static async IAsyncEnumerable<AuditRecord> ToAsyncEnumerable(IReadOnlyList<AuditRecord> items)
    {
       for (var i = 0; i < items.Count; i++)

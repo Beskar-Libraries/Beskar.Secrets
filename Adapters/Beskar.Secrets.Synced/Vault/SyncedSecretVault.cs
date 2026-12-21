@@ -140,6 +140,7 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
             }
 
             Volatile.Write(ref _started, 1);
+            _localVault.NotifyActiveSecrets();
 
             if (_options.FallbackSyncInterval.HasValue && _options.FallbackSyncInterval.Value > TimeSpan.Zero)
             {
@@ -325,6 +326,20 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
       ThrowIfDisposed();
 
       var localRev = Volatile.Read(ref _lastAppliedRevision);
+
+      if (!IsStarted)
+      {
+         return new SyncedVaultHealth(
+            _options.NodeId,
+            localRev,
+            StoreRevision: localRev,
+            ReplicationLag: 0L,
+            _sealingKeys.CurrentEpoch,
+            ActiveSecretCount: 0,
+            KeyVersionCount: 0,
+            IsHealthy: false);
+      }
+
       var storeRev = await _store.GetLatestRevisionAsync(ct).ConfigureAwait(false);
       var lag = Math.Max(0L, storeRev - localRev);
       var activeSecrets = _localVault.ListNames().Count;
@@ -399,6 +414,22 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
          return new(SecretError.InvalidArgument("MaxVersions must not be negative."));
       }
 
+      if (options.TimeToLive.HasValue && options.TimeToLive.Value <= TimeSpan.Zero)
+      {
+         return new(SecretError.InvalidArgument("TimeToLive must be greater than zero."));
+      }
+
+      if (options.Tags is not null)
+      {
+         foreach (var pair in options.Tags)
+         {
+            if (pair.Key is null || pair.Value is null)
+            {
+               return new(SecretError.InvalidArgument("Secret tag keys and values must not be null."));
+            }
+         }
+      }
+
       var maxAttempts = options.ExpectedVersion.HasValue ? 1 : Math.Max(1, _options.MaxConcurrentWriteRetries);
 
       for (var attempt = 0; attempt < maxAttempts; attempt++)
@@ -424,6 +455,11 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
             EmitAudit(SecretAuditAction.OperationGuarded, name, currentHead, succeeded: false, SecretErrorCode.OperationGuarded);
             return new(SecretError.OperationGuarded(
                $"Secret '{name}' is protected by '{SecretPutOptions.RetainAllVersionsTag}'; setting MaxVersions > 0 would permanently prune historical encryption key versions."));
+         }
+
+         if (currentHead == uint.MaxValue)
+         {
+            return new(SecretError.InvalidArgument($"Secret '{name}' has reached maximum version limit."));
          }
 
          var nextVersion = currentHead + 1;
@@ -552,7 +588,7 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
          now.UtcTicks,
          sealedRow.Success.Ciphertext,
          advancesHeadVersion: false,
-         expectedHeadVersion: null,
+         expectedHeadVersion: metaResult.Success.Version,
          ct).ConfigureAwait(false);
 
       if (appendResult.Failed)
@@ -639,7 +675,7 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
          now.UtcTicks,
          sealedRow.Success.Ciphertext,
          advancesHeadVersion: false,
-         expectedHeadVersion: null,
+         expectedHeadVersion: latest.Version,
          ct).ConfigureAwait(false);
 
       if (appendResult.Failed)
@@ -711,6 +747,8 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
          return new(sealedRow.Error);
       }
 
+      uint? expectedHead = version.HasValue ? null : versionsResult.Success![^1].Version;
+
       var appendResult = await _store.AppendMutationAsync(
          SyncedEntityKind.Secret,
          name,
@@ -719,7 +757,7 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
          now.UtcTicks,
          sealedRow.Success.Ciphertext,
          advancesHeadVersion: false,
-         expectedHeadVersion: null,
+         expectedHeadVersion: expectedHead,
          ct).ConfigureAwait(false);
 
       if (appendResult.Failed)
@@ -818,6 +856,11 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
          return new(SecretError.InvalidArgument("Unsupported key algorithm or purpose."));
       }
 
+      if (lifetime.HasValue && lifetime.Value <= TimeSpan.Zero)
+      {
+         return new(SecretError.InvalidArgument("Key lifetime must be greater than zero."));
+      }
+
       var syncBefore = await SyncAsync(ct).ConfigureAwait(false);
 
       if (syncBefore.Failed)
@@ -898,6 +941,11 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
          return new(SecretError.Create(SecretErrorCode.UnsupportedAlgorithm, "Unsupported cipher algorithm."));
       }
 
+      if (lifetime.HasValue && lifetime.Value <= TimeSpan.Zero)
+      {
+         return new(SecretError.InvalidArgument("Key lifetime must be greater than zero."));
+      }
+
       var maxAttempts = Math.Max(1, _options.MaxConcurrentWriteRetries);
 
       for (var attempt = 0; attempt < maxAttempts; attempt++)
@@ -914,6 +962,11 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
          if (currentHead == 0)
          {
             return new(SecretError.KeyNotFound(keyName));
+         }
+
+         if (currentHead == uint.MaxValue)
+         {
+            return new(SecretError.InvalidArgument($"Key '{keyName}' has reached maximum version limit."));
          }
 
          var nextVersion = currentHead + 1;
@@ -1012,7 +1065,9 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
          return syncBefore;
       }
 
-      if (GetLocalKeyHeadVersion(keyName) < version || version == 0)
+      var headVersion = GetLocalKeyHeadVersion(keyName);
+
+      if (headVersion < version || version == 0)
       {
          return new(SecretError.KeyNotFound(keyName, version));
       }
@@ -1050,7 +1105,7 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
          now.UtcTicks,
          sealedRow.Success.Ciphertext,
          advancesHeadVersion: false,
-         expectedHeadVersion: null,
+         expectedHeadVersion: allowRevokeActive ? null : headVersion,
          ct).ConfigureAwait(false);
 
       if (appendResult.Failed)
@@ -1104,19 +1159,56 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
          if (acquired)
          {
             _syncGate.Release();
+            _syncGate.Dispose();
+            _startGate.Dispose();
          }
 
-         _syncGate.Dispose();
-         _startGate.Dispose();
          _disposeCts.Dispose();
       }
    }
 
    /// <inheritdoc />
-   public ValueTask DisposeAsync()
+   public async ValueTask DisposeAsync()
    {
-      Dispose();
-      return ValueTask.CompletedTask;
+      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      {
+         return;
+      }
+
+      if (_fallbackTimer is not null)
+      {
+         await _fallbackTimer.DisposeAsync().ConfigureAwait(false);
+      }
+
+      _busSubscription?.Dispose();
+      await _disposeCts.CancelAsync().ConfigureAwait(false);
+
+      var acquired = false;
+
+      try
+      {
+         acquired = await _syncGate.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+      }
+      catch (ObjectDisposedException)
+      {
+      }
+
+      try
+      {
+         _localVault.Dispose();
+         _localKeyRing.Dispose();
+      }
+      finally
+      {
+         if (acquired)
+         {
+            _syncGate.Release();
+            _syncGate.Dispose();
+            _startGate.Dispose();
+         }
+
+         _disposeCts.Dispose();
+      }
    }
 
    internal static SecretError CreateNotStartedError()
@@ -1185,6 +1277,11 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
                if (gapSnap.Failed)
                {
                   return gapSnap;
+               }
+
+               if (Volatile.Read(ref _lastAppliedRevision) > cursor)
+               {
+                  continue;
                }
             }
 
@@ -1277,10 +1374,7 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
 
          await SyncAsync(CancellationToken.None).ConfigureAwait(false);
       }
-      catch (ObjectDisposedException)
-      {
-      }
-      catch (OperationCanceledException)
+      catch (Exception)
       {
       }
    }
@@ -1337,7 +1431,7 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
       var secretsLen = reader.ReadBigEndian<int>();
       var keysLen = reader.ReadBigEndian<int>();
 
-      if (secretsLen < 0 || keysLen < 0 || secretsLen + keysLen != reader.BytesRemaining)
+      if (secretsLen < 0 || keysLen < 0 || (long)secretsLen + keysLen != reader.BytesRemaining)
       {
          return new(SecretError.CorruptedData("Decrypted snapshot sections are malformed."));
       }
@@ -1345,14 +1439,23 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
       var secretsSlice = reader.ReadBytes(secretsLen);
       var keysSlice = reader.ReadBytes(keysLen);
 
+      using var previousKeys = _localKeyRing.ExportBinarySnapshot();
+      var restoreKeys = _localKeyRing.RestoreBinarySnapshot(keysSlice);
+
+      if (restoreKeys.Failed)
+      {
+         return restoreKeys;
+      }
+
       var restoreSecrets = _localVault.RestoreBinarySnapshot(secretsSlice, notifyObservers);
 
       if (restoreSecrets.Failed)
       {
+         _ = _localKeyRing.RestoreBinarySnapshot(previousKeys.AsSpan());
          return restoreSecrets;
       }
 
-      return _localKeyRing.RestoreBinarySnapshot(keysSlice);
+      return new();
    }
 
    private VoidResult<SecretError> ApplyEncryptedRecord(in EncryptedBackingRecord record)
@@ -1386,9 +1489,9 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
                var maxVersions = reader.ReadBigEndian<int>();
                var tagCount = reader.ReadBigEndian<int>();
 
-               if (tagCount < 0)
+               if (tagCount < 0 || tagCount > reader.BytesRemaining / 8)
                {
-                  return new(SecretError.CorruptedData("Negative tag count in PutSecret payload."));
+                  return new(SecretError.CorruptedData("Invalid tag count in PutSecret payload."));
                }
 
                Dictionary<string, string>? tags = null;
@@ -1428,6 +1531,11 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
 
                var valBytes = reader.ReadBytes(valLen);
 
+               if (reader.BytesRemaining != 0)
+               {
+                  return new(SecretError.CorruptedData("Unexpected trailing bytes in PutSecret payload."));
+               }
+
                var res = _localVault.SetDeterministic(record.TargetName, valBytes, createdAt, expiresAt, expectedVersion: null, maxVersions, tags);
                return res.Failed ? new(res.Error) : new();
             }
@@ -1435,6 +1543,17 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
             case SyncedMutationKind.DeleteSecret:
             {
                var deletedAt = new DateTimeOffset(reader.ReadBigEndian<long>(), TimeSpan.Zero);
+
+               if (reader.BytesRemaining != 0)
+               {
+                  return new(SecretError.CorruptedData("Unexpected trailing bytes in DeleteSecret payload."));
+               }
+
+               if (record.Version > 0 && GetLocalSecretHeadVersion(record.TargetName) != record.Version)
+               {
+                  return new();
+               }
+
                var res = _localVault.DeleteDeterministic(record.TargetName, deletedAt);
                return res.Failed && res.Error.Code != SecretErrorCode.NotFound ? res : new();
             }
@@ -1442,6 +1561,17 @@ public sealed class SyncedSecretVault : ISecretVault, IAsyncDisposable
             case SyncedMutationKind.UndeleteSecret:
             {
                var restoredAt = new DateTimeOffset(reader.ReadBigEndian<long>(), TimeSpan.Zero);
+
+               if (reader.BytesRemaining != 0)
+               {
+                  return new(SecretError.CorruptedData("Unexpected trailing bytes in UndeleteSecret payload."));
+               }
+
+               if (record.Version > 0 && GetLocalSecretHeadVersion(record.TargetName) != record.Version)
+               {
+                  return new();
+               }
+
                var res = _localVault.UndeleteDeterministic(record.TargetName, restoredAt);
                return res.Failed && res.Error.Code != SecretErrorCode.NotFound ? res : new();
             }

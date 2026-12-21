@@ -1,3 +1,8 @@
+using System.Collections;
+using System.Data;
+using System.Data.Common;
+using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Security.Cryptography;
 using Beskar.Secrets.Contracts.Enums;
 using Beskar.Secrets.Synced.Enums;
@@ -169,6 +174,268 @@ public sealed class RelationalStoreEdgeCaseTests
          {
             Directory.Delete(dir, recursive: true);
          }
+      }
+   }
+
+   [Test]
+   public async Task SqliteStoreEnforcesFullSynchronousOnWriteConnectionsAndMapsBusyLocks()
+   {
+      var dir = Path.Combine(Path.GetTempPath(), $"bsk-sqlite-sync-{Guid.NewGuid():N}");
+      Directory.CreateDirectory(dir);
+      var dbPath = Path.Combine(dir, "durable.db");
+
+      try
+      {
+         var observedSyncModes = new List<long>();
+         var store = new RelationalSecretBackingStore(
+            () => new SynchronousObservingConnection(new SqliteConnection($"Data Source={dbPath}"), observedSyncModes),
+            SecretSqlDialect.Sqlite);
+
+         await store.EnsureInitializedAsync();
+         observedSyncModes.Clear();
+
+         var res = await store.AppendMutationAsync(
+            SyncedEntityKind.Secret,
+            "s/durable",
+            1,
+            1,
+            100,
+            new byte[32],
+            advancesHeadVersion: true,
+            expectedHeadVersion: 0);
+
+         await Assert.That(res.IsSuccess).IsTrue();
+         await Assert.That(observedSyncModes.Count).IsGreaterThan(0);
+         await Assert.That(observedSyncModes[^1]).IsEqualTo(2L);
+
+         var busyStore = new RelationalSecretBackingStore(() => new BusyThrowingConnection(), SecretSqlDialect.Sqlite);
+         var busyResult = await busyStore.AppendMutationAsync(
+            SyncedEntityKind.Secret,
+            "s/busy",
+            1,
+            1,
+            100,
+            new byte[32],
+            advancesHeadVersion: true,
+            expectedHeadVersion: 0);
+
+         await Assert.That(busyResult.Failed).IsTrue();
+         await Assert.That(busyResult.Error.Code).IsEqualTo(SecretErrorCode.VersionConflict);
+      }
+      finally
+      {
+         SqliteConnection.ClearAllPools();
+
+         if (Directory.Exists(dir))
+         {
+            Directory.Delete(dir, recursive: true);
+         }
+      }
+   }
+
+   private sealed class SynchronousObservingConnection : DbConnection
+   {
+      private readonly SqliteConnection _inner;
+      private readonly List<long> _observedSyncModes;
+
+      public SynchronousObservingConnection(SqliteConnection inner, List<long> observedSyncModes)
+      {
+         _inner = inner;
+         _observedSyncModes = observedSyncModes;
+      }
+
+      [AllowNull]
+      public override string ConnectionString
+      {
+         get => _inner.ConnectionString;
+         set => _inner.ConnectionString = value ?? string.Empty;
+      }
+
+      public override string Database => _inner.Database;
+
+      public override string DataSource => _inner.DataSource;
+
+      public override string ServerVersion => _inner.ServerVersion;
+
+      public override ConnectionState State => _inner.State;
+
+      public override void ChangeDatabase(string databaseName) => _inner.ChangeDatabase(databaseName);
+
+      public override void Close()
+      {
+         if (_inner.State == ConnectionState.Open)
+         {
+            using var cmd = _inner.CreateCommand();
+            cmd.CommandText = "PRAGMA synchronous;";
+            var mode = Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+            _observedSyncModes.Add(mode);
+         }
+
+         _inner.Close();
+      }
+
+      public override void Open() => _inner.Open();
+
+      public override Task OpenAsync(CancellationToken cancellationToken) => _inner.OpenAsync(cancellationToken);
+
+      protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel)
+         => _inner.BeginTransaction(isolationLevel);
+
+      protected override DbCommand CreateDbCommand() => _inner.CreateCommand();
+
+      protected override void Dispose(bool disposing)
+      {
+         if (disposing)
+         {
+            Close();
+            _inner.Dispose();
+         }
+
+         base.Dispose(disposing);
+      }
+
+      public override async ValueTask DisposeAsync()
+      {
+         Close();
+         await _inner.DisposeAsync().ConfigureAwait(false);
+         await base.DisposeAsync().ConfigureAwait(false);
+      }
+   }
+
+   private sealed class BusyThrowingConnection : DbConnection
+   {
+      private ConnectionState _state = ConnectionState.Closed;
+
+      [AllowNull]
+      public override string ConnectionString { get; set; } = string.Empty;
+
+      public override string Database => "busy";
+
+      public override string DataSource => "busy";
+
+      public override string ServerVersion => "1.0";
+
+      public override ConnectionState State => _state;
+
+      public override void ChangeDatabase(string databaseName)
+      {
+      }
+
+      public override void Close() => _state = ConnectionState.Closed;
+
+      public override void Open() => _state = ConnectionState.Open;
+
+      protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel)
+         => throw new NotSupportedException();
+
+      protected override DbCommand CreateDbCommand() => new BusyThrowingCommand(this);
+   }
+
+   private sealed class BusyThrowingCommand : DbCommand
+   {
+      private readonly BusyThrowingConnection _conn;
+      private readonly EmptyParameterCollection _parameters = new();
+
+      public BusyThrowingCommand(BusyThrowingConnection conn)
+      {
+         _conn = conn;
+      }
+
+      [AllowNull]
+      public override string CommandText { get; set; } = string.Empty;
+
+      public override int CommandTimeout { get; set; }
+
+      public override CommandType CommandType { get; set; }
+
+      public override bool DesignTimeVisible { get; set; }
+
+      public override UpdateRowSource UpdatedRowSource { get; set; }
+
+      protected override DbConnection? DbConnection { get => _conn; set { } }
+
+      protected override DbParameterCollection DbParameterCollection => _parameters;
+
+      protected override DbTransaction? DbTransaction { get; set; }
+
+      public override void Cancel()
+      {
+      }
+
+      public override int ExecuteNonQuery()
+      {
+         if (CommandText.Contains("BEGIN IMMEDIATE", StringComparison.OrdinalIgnoreCase))
+         {
+            throw new SqliteException("database is locked", 5);
+         }
+
+         return 0;
+      }
+
+      public override object? ExecuteScalar() => throw new SqliteException("database is locked", 5);
+
+      public override void Prepare()
+      {
+      }
+
+      protected override DbParameter CreateDbParameter() => new SqliteParameter();
+
+      protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior)
+         => throw new SqliteException("database is locked", 5);
+   }
+
+   private sealed class EmptyParameterCollection : DbParameterCollection
+   {
+      private readonly List<object> _items = [];
+
+      public override int Count => _items.Count;
+
+      public override object SyncRoot => this;
+
+      public override int Add(object value)
+      {
+         _items.Add(value);
+         return _items.Count - 1;
+      }
+
+      public override void AddRange(Array values)
+      {
+      }
+
+      public override void Clear() => _items.Clear();
+
+      public override bool Contains(object value) => _items.Contains(value);
+
+      public override bool Contains(string value) => false;
+
+      public override void CopyTo(Array array, int index)
+      {
+      }
+
+      public override IEnumerator GetEnumerator() => _items.GetEnumerator();
+
+      public override int IndexOf(object value) => _items.IndexOf(value);
+
+      public override int IndexOf(string parameterName) => -1;
+
+      public override void Insert(int index, object value) => _items.Insert(index, value);
+
+      public override void Remove(object value) => _items.Remove(value);
+
+      public override void RemoveAt(int index) => _items.RemoveAt(index);
+
+      public override void RemoveAt(string parameterName)
+      {
+      }
+
+      protected override DbParameter GetParameter(int index) => (DbParameter)_items[index];
+
+      protected override DbParameter GetParameter(string parameterName) => throw new NotSupportedException();
+
+      protected override void SetParameter(int index, DbParameter value) => _items[index] = value;
+
+      protected override void SetParameter(string parameterName, DbParameter value)
+      {
       }
    }
 }

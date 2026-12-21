@@ -8,6 +8,9 @@ using Beskar.Secrets.Contracts.Models;
 using Beskar.Secrets.Contracts.Primitives;
 using Beskar.Secrets.Extensions;
 using Beskar.Secrets.Keys;
+using Beskar.Secrets.Synced.Enums;
+using Beskar.Secrets.Synced.Interfaces;
+using Beskar.Secrets.Synced.Models;
 using Beskar.Secrets.Synced.Stores;
 using Beskar.Secrets.Synced.Vault;
 using Beskar.Secrets.Vault;
@@ -145,6 +148,67 @@ public sealed class BeskarSecretsHealthCheckTests
       var failingCheck = new BeskarSecretsHealthCheck(new FailingListVault());
       var failedReport = await failingCheck.CheckHealthAsync(new HealthCheckContext());
       await Assert.That(failedReport.Status).IsEqualTo(HealthStatus.Unhealthy);
+   }
+
+   [Test]
+   public async Task HealthCheckReturnsUnhealthyWithoutThrowingWhenBackingStoreThrowsOrIsUninitialized()
+   {
+      var key = new byte[32];
+      RandomNumberGenerator.Fill(key);
+      using var epochs = new EpochSealingKeyRing(key, 1);
+      var throwingStore = new FailingRevisionBackingStore();
+      await using var synced = new SyncedSecretVault(throwingStore, epochs);
+      await synced.StartAsync();
+
+      throwingStore.ThrowOnGetLatest = true;
+      var check = new BeskarSecretsHealthCheck(synced);
+      var result = await check.CheckHealthAsync(new HealthCheckContext());
+
+      await Assert.That(result.Status).IsEqualTo(HealthStatus.Unhealthy);
+   }
+
+   private sealed class FailingRevisionBackingStore : ISecretBackingStore
+   {
+      private readonly InMemorySecretBackingStore _inner = new();
+
+      public bool ThrowOnGetLatest { get; set; }
+
+      public ValueTask EnsureInitializedAsync(CancellationToken ct = default)
+         => _inner.EnsureInitializedAsync(ct);
+
+      public ValueTask<Result<long, SecretError>> AppendMutationAsync(
+         SyncedEntityKind entityKind,
+         string targetName,
+         uint recordVersion,
+         uint epoch,
+         long createdAtUtcTicks,
+         byte[] encryptedPayload,
+         bool advancesHeadVersion,
+         uint? expectedHeadVersion,
+         CancellationToken ct = default)
+         => _inner.AppendMutationAsync(entityKind, targetName, recordVersion, epoch, createdAtUtcTicks, encryptedPayload, advancesHeadVersion, expectedHeadVersion, ct);
+
+      public ValueTask<IReadOnlyList<EncryptedBackingRecord>> ReadChangesSinceAsync(long afterRevision, int maxCount, CancellationToken ct = default)
+         => _inner.ReadChangesSinceAsync(afterRevision, maxCount, ct);
+
+      public ValueTask<long> GetLatestRevisionAsync(CancellationToken ct = default)
+      {
+         if (ThrowOnGetLatest)
+         {
+            throw new IOException("simulated database outage");
+         }
+
+         return _inner.GetLatestRevisionAsync(ct);
+      }
+
+      public ValueTask<EncryptedBackingSnapshot?> ReadLatestSnapshotAsync(CancellationToken ct = default)
+         => _inner.ReadLatestSnapshotAsync(ct);
+
+      public ValueTask<VoidResult<SecretError>> SaveSnapshotAndCompactAsync(long snapshotRevision, uint epoch, long createdAtUtcTicks, byte[] encryptedSnapshot, CancellationToken ct = default)
+         => _inner.SaveSnapshotAndCompactAsync(snapshotRevision, epoch, createdAtUtcTicks, encryptedSnapshot, ct);
+
+      public ValueTask<IReadOnlyList<uint>> GetReferencedEpochsAsync(CancellationToken ct = default)
+         => _inner.GetReferencedEpochsAsync(ct);
    }
 
    [Test]

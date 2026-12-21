@@ -75,6 +75,10 @@ public sealed class BeskarSecretsHealthCheck : IHealthCheck
          {
             return HealthCheckResult.Unhealthy("SyncedSecretVault has been disposed.");
          }
+         catch (Exception ex) when (ex is not OperationCanceledException)
+         {
+            return HealthCheckResult.Unhealthy($"SyncedSecretVault health probe failed: {ex.Message}", ex);
+         }
       }
 
       if (_vault is SealedFileVault sealedVault)
@@ -90,18 +94,25 @@ public sealed class BeskarSecretsHealthCheck : IHealthCheck
             : HealthCheckResult.Healthy("SealedFileVault is unsealed and healthy.", data);
       }
 
-      var listResult = await _vault.ListNamesAsync(prefix: null, cancellationToken).ConfigureAwait(false);
-
-      if (listResult.Failed)
+      try
       {
-         return HealthCheckResult.Unhealthy($"Vault probe failed: {listResult.Error}");
-      }
+         var listResult = await _vault.ListNamesAsync(prefix: null, cancellationToken).ConfigureAwait(false);
 
-      return HealthCheckResult.Healthy(
-         "Secret vault is accessible.",
-         new Dictionary<string, object>(StringComparer.Ordinal)
+         if (listResult.Failed)
          {
-            ["active_secrets"] = listResult.Success!.Count
-         });
+            return HealthCheckResult.Unhealthy($"Vault probe failed: {listResult.Error}");
+         }
+
+         return HealthCheckResult.Healthy(
+            "Secret vault is accessible.",
+            new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+               ["active_secrets"] = listResult.Success!.Count
+            });
+      }
+      catch (Exception ex) when (ex is not OperationCanceledException)
+      {
+         return HealthCheckResult.Unhealthy($"Vault probe threw an exception: {ex.Message}", ex);
+      }
    }
 }

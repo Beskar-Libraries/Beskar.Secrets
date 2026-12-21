@@ -46,6 +46,12 @@ public sealed class BeskarSecretsConfigurationProvider : ConfigurationProvider, 
             for (var i = 0; i < names.Count; i++)
             {
                var name = names[i];
+
+               if (!MatchesPrefix(name, _source.Prefix))
+               {
+                  continue;
+               }
+
                var readResult = _source.Vault.GetAsync(name).GetAwaiter().GetResult();
 
                if (readResult.Failed)
@@ -75,8 +81,7 @@ public sealed class BeskarSecretsConfigurationProvider : ConfigurationProvider, 
          return;
       }
 
-      if (!string.IsNullOrEmpty(_source.Prefix)
-         && !changeEvent.SecretName.StartsWith(_source.Prefix, StringComparison.Ordinal))
+      if (!MatchesPrefix(changeEvent.SecretName, _source.Prefix))
       {
          return;
       }
@@ -98,6 +103,31 @@ public sealed class BeskarSecretsConfigurationProvider : ConfigurationProvider, 
       }
 
       _subscription?.Dispose();
+
+      lock (_loadGate)
+      {
+         Data = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+      }
+   }
+
+   private static bool MatchesPrefix(string secretName, string? prefix)
+   {
+      if (string.IsNullOrEmpty(prefix))
+      {
+         return true;
+      }
+
+      if (!secretName.StartsWith(prefix, StringComparison.Ordinal))
+      {
+         return false;
+      }
+
+      if (prefix.EndsWith('/'))
+      {
+         return true;
+      }
+
+      return secretName.Length == prefix.Length || secretName[prefix.Length] == '/';
    }
 
    private string MapToConfigurationKey(string secretName)

@@ -54,6 +54,18 @@ public sealed class MqttSecretInvalidationBusTests
    }
 
    [Test]
+   public async Task ConstructorRejectsWildcardOrNullTopicsAndUndersizedHmacKeys()
+   {
+      await using var client = MqttClientFactory.Create(new MemoryNetworkClient(new MemoryTransportOptions()));
+
+      await Assert.That(() => new MqttSecretInvalidationBus(client, new MqttSecretInvalidationBusOptions { Topic = "beskar/+/invalidations" })).Throws<ArgumentException>();
+      await Assert.That(() => new MqttSecretInvalidationBus(client, new MqttSecretInvalidationBusOptions { Topic = "beskar/secrets/#" })).Throws<ArgumentException>();
+      await Assert.That(() => new MqttSecretInvalidationBus(client, new MqttSecretInvalidationBusOptions { Topic = "beskar/secrets\0bad" })).Throws<ArgumentException>();
+      await Assert.That(() => new MqttSecretInvalidationBus(client, new MqttSecretInvalidationBusOptions { HmacKey = new byte[1] })).Throws<ArgumentException>();
+      await Assert.That(() => new MqttSecretInvalidationBus(client, new MqttSecretInvalidationBusOptions { HmacKey = new byte[15] })).Throws<ArgumentException>();
+   }
+
+   [Test]
    public async Task ThreeNodeClusterReplicatesInstantlyIgnoresOtherTopicsAndCatchesUpAfterDisconnect()
    {
       const string topic = "beskar/secrets/cluster-a/invalidations";

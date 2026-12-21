@@ -68,4 +68,7 @@ public sealed class SecretAuditOptions
 
    /// <summary>Gets or sets an optional callback notified if the underlying <c>IAuditRecorder</c> throws during background dispatch.</summary>
    public Action<Exception>? OnRecorderException { get; set; }
+
+   /// <summary>Gets or sets an optional callback notified if an audit event is dropped due to queue saturation.</summary>
+   public Action<SecretAuditEvent>? OnEventDropped { get; set; }
 }
