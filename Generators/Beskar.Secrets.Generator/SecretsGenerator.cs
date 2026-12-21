@@ -20,7 +20,8 @@ public sealed partial class SecretsGenerator : IIncrementalGenerator
          .ForAttributeWithMetadataName(
             SecretSectionAttributeMetadataName,
             static (node, _) => node is TypeDeclarationSyntax,
-            TransformSection);
+            TransformSection)
+         .WithTrackingName("SecretSections");
 
       context.RegisterSourceOutput(sections, RenderSection);
    }

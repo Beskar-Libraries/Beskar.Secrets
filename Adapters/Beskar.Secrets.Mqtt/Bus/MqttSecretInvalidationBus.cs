@@ -90,7 +90,7 @@ public sealed class MqttSecretInvalidationBus : ISecretInvalidationBus
 
       var payload = SecretSyncNotificationCodec.Encode(in notification);
 
-      var publishOptions = new PublishOptions(_hmacKey is not null ? 128 : 0)
+      var publishOptions = new PublishOptions(128)
       {
          TopicUtf8Bytes = _topicUtf8,
          Payload = new ReadOnlySequence<byte>(payload),
